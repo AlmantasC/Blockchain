@@ -1,10 +1,5 @@
 # Supaprastinta blokų grandinė (Blokų grandinių technologijos, 2 užduotis, v0.1)
 
-Saugykla: <https://github.com/AlmantasC/Blockchain>
-
-> **Svarbu.** Tai deterministinė, vieno proceso mokomoji simuliacija, o ne „Bitcoin“ ar tinklinė kriptovaliuta.
-> Maišos funkcija nėra kriptografinė, todėl šios sistemos negalima naudoti realioms lėšoms ar duomenims saugoti (žr. 4 skyrių).
-
 ## Turinys
 1. [Santrauka](#1-santrauka)
 2. [Paleidimas](#2-paleidimas)
@@ -77,7 +72,8 @@ Iš saugyklos šakninio katalogo:
 
 ## 4. Maišos funkcija
 
-`mylib.cpp` yra projekto nuosava deterministinė fiksuoto ilgio (64 hex simboliai) maišos funkcija `hash` (versija 1.0). Jos parametrai inicializuojami iš fiksuoto seed, todėl rezultatai atkuriami.
+`mylib.cpp` yra projekto nuosava deterministinė fiksuoto ilgio (64 hex simboliai) maišos funkcija `hash`. Jos parametrai inicializuojami iš fiksuoto seed, todėl rezultatai atkuriami.
+https://github.com/AlmantasC/BlockchainHash
 
 > Tai lengva mokomoji maiša, **ne kriptografinė**. Simuliuoti viešieji raktai, transakcijų ID ir darbo įrodymas negali apsaugoti realių lėšų ar duomenų.
 
@@ -115,12 +111,9 @@ Testai patikrina visus 100 blokų ir tai, kad pradinis ir galutinis bendri liku�
 
 ## 7. Versija ir apribojimai
 
-- Ši saugyklos būsena yra **tik v0.1**. Vėlesni užduoties etapai (įskaitant Merkle šaknis ir konkuruojančius blokų kandidatus) čia neįgyvendinti.
 - Maišos funkcija nėra kriptografinė (žr. 4 skyrių).
 - Tai vieno proceso simuliacija be tinklo, parašų ir mokesčių (žr. 1 skyrių).
 
 ## 8. DI naudojimas ir autorystė
 
 **Įrankis:** GitHub Copilot padėjo atlikti realizaciją, parašyti dokumentaciją ir atlikti patikras.
-
-> **Pastaba prieš pateikiant darbą:** saugyklos savininkas turi nurodyti tikruosius autorių vardus ir kiekvieno individualų indėlį, kaip reikalaujama pagal kurso nuostatas.
