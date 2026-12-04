@@ -139,12 +139,13 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="..\..\..\Documents\GitHub\BlockchainHash\mylib.cpp" />
+    <ClCompile Include="BlockchainModel.cpp" />
     <ClCompile Include="Blockchain.cpp" />
     <ClCompile Include="mylib.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="mylib.h" />
+    <ClInclude Include="BlockchainModel.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
