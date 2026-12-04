@@ -1,42 +1,89 @@
-# Simplified Blockchain - v0.1
+# Supaprastinta blokų grandinė (Blokų grandinių technologijos, 2 užduotis, v0.1)
 
-Repository: <https://github.com/AlmantasC/Blockchain>
+Saugykla: <https://github.com/AlmantasC/Blockchain>
 
-This repository implements the first milestone (v0.1) of the simplified blockchain assignment. It is a deterministic, single-process teaching simulation, not Bitcoin or a networked cryptocurrency. Merkle trees, competing miners, transaction fees/rewards, UTXO, signatures, and peer-to-peer networking are outside this version's scope.
+> **Svarbu.** Tai deterministinė, vieno proceso mokomoji simuliacija, o ne „Bitcoin“ ar tinklinė kriptovaliuta.
+> Maišos funkcija nėra kriptografinė, todėl šios sistemos negalima naudoti realioms lėšoms ar duomenims saugoti (žr. 4 skyrių).
 
-## Build and run
+## Turinys
+1. [Santrauka](#1-santrauka)
+2. [Paleidimas](#2-paleidimas)
+3. [v0.1 modelis](#3-v01-modelis)
+4. [Maišos funkcija](#4-maišos-funkcija)
+5. [Atkuriamas pavyzdys](#5-atkuriamas-pavyzdys)
+6. [Patikros](#6-patikros)
+7. [Versija ir apribojimai](#7-versija-ir-apribojimai)
+8. [DI naudojimas ir autorystė](#8-di-naudojimas-ir-autorystė)
 
-Open `Blockchain.slnx` in Visual Studio, select **Debug | x64**, then build and run the `Blockchain` project. From the repository root, run:
+## 1. Santrauka
 
+Šioje saugykloje įgyvendintas pirmasis (v0.1) supaprastintos blokų grandinės užduoties etapas. Programa sugeneruoja 1 000 vartotojų ir 10 000 pervedimų, sudeda juos į blokus, „iškasa“ kiekvieną bloką (darbo įrodymas) ir galiausiai iš naujo patikrina visą grandinę.
+
+| Sritis | v0.1 sprendimas |
+|---|---|
+| Registro modelis | Sąskaitų likučių (ne UTXO) |
+| Vartotojai / transakcijos | 1 000 / 10 000 |
+| Bloko dydis | Ne daugiau kaip 100 transakcijų |
+| Maišos funkcija | Nuosava (`mylib.cpp`), 64 hex simboliai |
+| Darbo įrodymas | Sunkumas 3 (maiša prasideda `000`) |
+| Atkuriamumas | Fiksuotas generatoriaus seed, deterministinės laiko žymos |
+
+**Į šią versiją neįtraukta:** Merkle medžiai, konkuruojantys kasėjai, mokesčiai ir atlygis, UTXO, parašai ir tarpusavio (P2P) tinklas.
+
+## 2. Paleidimas
+
+### Kompiliavimas
+Atidarykite `Blockchain.slnx` programoje Visual Studio, pasirinkite **Debug | x64**, tada sukompiliuokite ir paleiskite projektą `Blockchain`.
+
+### Paleidimas
+Iš saugyklos šakninio katalogo:
 ```powershell
 .\x64\Debug\Blockchain.exe
 ```
 
-Run the built-in checks with:
-
+Įmontuoti testai:
 ```powershell
 .\x64\Debug\Blockchain.exe --self-test
 ```
 
-The default run prints each accepted block's height, transaction count, previous hash, transaction root, block hash, difficulty, nonce, attempts, and mining time, followed by totals. `--help` lists the supported command-line options.
+- Numatytasis paleidimas kiekvienam priimtam blokui išveda aukštį, transakcijų skaičių, ankstesnę maišą, transakcijų šaknį, bloko maišą, sunkumą, `nonce`, bandymų skaičių ir kasimo laiką, o pabaigoje – bendrus rezultatus.
+- `--help` išveda palaikomų komandų eilutės parametrų sąrašą.
 
-## v0.1 model
+## 3. v0.1 modelis
 
-- A fixed generator seed (`0x5EED0F1A5C0DE001`) creates 1,000 users with simulated public-key identifiers and initial integer balances from 100 through 1,000,000.
-- It creates 10,000 positive transfers between distinct users. Each transaction has `sender`, `receiver`, `amount`, a globally unique `sequence`, and a `transaction_id`. The ID is the custom hash of the UTF-8 bytes for `sender|receiver|amount|sequence`; the ID itself is not included in that input.
-- The ledger is an account-balance model. Candidate transfers are checked and applied in order to a temporary balance map. A block is accepted only after its transaction IDs, balances, transaction root, previous-block reference, header, and proof of work have been independently verified. Confirmed balances change only after the whole block passes.
-- Each block contains at most 100 transfers. The v0.1 `tx_root` is the hash of the concatenated, fixed-length transaction IDs in block order. The block header is serialized as `version|prev_hash|timestamp|tx_root|nonce|difficulty`.
-- A fixed empty genesis block starts the chain and is explicitly exempt from proof of work. Mined blocks use difficulty 3: their recalculated 64-character hexadecimal header hash must begin with `000`. Nonces are tried sequentially from zero.
-- Timestamps advance deterministically by 60 seconds per block, so the same seed produces the same transactions and block hashes. Mining durations are measured at runtime and therefore vary.
-- There are no fees or mining rewards. Every transfer conserves the total supply; the final chain is replayed and checked before its results are reported.
+### Vartotojai ir transakcijos
+- Fiksuotas generatoriaus seed (`0x5EED0F1A5C0DE001`) sukuria 1 000 vartotojų su simuliuotais viešojo rakto identifikatoriais ir pradiniais sveikaisiais likučiais nuo 100 iki 1 000 000.
+- Sugeneruojama 10 000 teigiamų pervedimų tarp skirtingų vartotojų. Kiekviena transakcija turi `sender`, `receiver`, `amount`, globaliai unikalų `sequence` ir `transaction_id`.
+- `transaction_id` – nuosavos maišos funkcijos reikšmė nuo UTF-8 baitų sekos `sender|receiver|amount|sequence`; pats ID į šią įvestį neįtraukiamas.
 
-## Hash function
+### Registras ir blokų priėmimas
+- Kandidatinės transakcijos tikrinamos ir taikomos eilės tvarka laikinam likučių žemėlapiui.
+- Blokas priimamas tik tada, kai nepriklausomai patikrinami transakcijų ID, likučiai, transakcijų šaknis, nuoroda į ankstesnį bloką, antraštė ir darbo įrodymas.
+- Patvirtinti likučiai keičiasi tik tada, kai visas blokas praeina patikrą.
 
-`mylib.cpp` contains the project's own deterministic, fixed-length 64-hex-character hash function (`hash`, version 1.0). Its parameters are initialized from a fixed seed, making results reproducible. It is a lightweight educational hash, **not a cryptographic hash**; the simulated public keys, transaction IDs, and proof of work must not be used to protect real funds or data.
+### Blokai
+- Viename bloke – ne daugiau kaip 100 pervedimų.
+- v0.1 `tx_root` – sujungtų, vienodo ilgio transakcijų ID (bloko tvarka) maiša (tai **ne** Merkle medis).
+- Bloko antraštė serializuojama kaip `version|prev_hash|timestamp|tx_root|nonce|difficulty`.
 
-## Reproducible example
+### Genezės blokas ir kasimas
+- Grandinę pradeda fiksuotas tuščias genezės blokas; jam darbo įrodymas netaikomas.
+- Kasami blokai naudoja sunkumą 3: perskaičiuota 64 simbolių hex antraštės maiša turi prasidėti `000`.
+- `nonce` perrenkamas nuosekliai nuo nulio.
 
-A default run with the committed seed reports:
+### Laikas ir bendras kiekis
+- Laiko žymos didėja deterministiškai po 60 s kiekvienam blokui, todėl tas pats seed visada sukuria tas pačias transakcijas ir tas pačias bloko maišas. Kasimo trukmė matuojama paleidimo metu, todėl kinta.
+- Mokesčių ir kasimo atlygio nėra. Kiekvienas pervedimas išlaiko bendrą kiekį: prieš pateikiant rezultatus galutinė grandinė pakartotinai atkuriama ir patikrinama.
+
+## 4. Maišos funkcija
+
+`mylib.cpp` yra projekto nuosava deterministinė fiksuoto ilgio (64 hex simboliai) maišos funkcija `hash` (versija 1.0). Jos parametrai inicializuojami iš fiksuoto seed, todėl rezultatai atkuriami.
+
+> Tai lengva mokomoji maiša, **ne kriptografinė**. Simuliuoti viešieji raktai, transakcijų ID ir darbo įrodymas negali apsaugoti realių lėšų ar duomenų.
+
+## 5. Atkuriamas pavyzdys
+
+Numatytasis paleidimas su įrašytu seed pateikia:
 
 ```text
 Users: 1000
@@ -48,16 +95,32 @@ Initial total balance: 510248929
 Final total balance: 510248929
 ```
 
-The first mined block begins with this deterministic header summary (the displayed mining time is intentionally omitted because it varies):
+Pirmasis iškastas blokas prasideda šia deterministine antraštės santrauka (rodomas kasimo laikas sąmoningai praleistas, nes jis kinta):
 
 ```text
 Block 1 | transactions=100 | prev_hash=a2b6c4c312c913705df77218394b53414ddd44d1e56df52f7a962d02a77a3e3d | tx_root=29d50ec79fa4a228b884dbaa3f8470a1b42b449c291ae48fd55d0054b94d8ba9 | hash=0009311e232aae1242cd8fc6960d5e69907588dc615dd342c1389da478859fff | difficulty=3 | nonce=261 | attempts=262
 ```
 
-## Checks
+## 6. Patikros
 
-`--self-test` checks deterministic hash output and length, canonical transaction serialization, valid balance transfers, rejection of overspending and tampered transactions, proof-of-work validation, and the complete 1,000-user/10,000-transaction simulation. It verifies all 100 blocks and checks that the initial and final total balances match.
+`--self-test` tikrina:
+- deterministinę maišos išvestį ir jos ilgį;
+- kanoninę transakcijų serializaciją;
+- teisingus likučių pervedimus;
+- permokėjimo ir pakeistų (suklastotų) transakcijų atmetimą;
+- darbo įrodymo tikrinimą;
+- pilną 1 000 vartotojų / 10 000 transakcijų simuliaciją.
 
-## Version and contribution notes
+Testai patikrina visus 100 blokų ir tai, kad pradinis ir galutinis bendri likučiai sutampa.
 
-This snapshot is v0.1 only; later assignment milestones (including Merkle roots and competing block candidates) are not implemented here. GitHub Copilot assisted with implementation, documentation, and verification. Before course submission, the repository owner should add the actual contributor names and their individual contributions, as required by the course.
+## 7. Versija ir apribojimai
+
+- Ši saugyklos būsena yra **tik v0.1**. Vėlesni užduoties etapai (įskaitant Merkle šaknis ir konkuruojančius blokų kandidatus) čia neįgyvendinti.
+- Maišos funkcija nėra kriptografinė (žr. 4 skyrių).
+- Tai vieno proceso simuliacija be tinklo, parašų ir mokesčių (žr. 1 skyrių).
+
+## 8. DI naudojimas ir autorystė
+
+**Įrankis:** GitHub Copilot padėjo atlikti realizaciją, parašyti dokumentaciją ir atlikti patikras.
+
+> **Pastaba prieš pateikiant darbą:** saugyklos savininkas turi nurodyti tikruosius autorių vardus ir kiekvieno individualų indėlį, kaip reikalaujama pagal kurso nuostatas.
