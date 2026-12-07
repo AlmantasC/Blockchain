@@ -141,9 +141,12 @@
   <ItemGroup>
     <ClCompile Include="BlockchainModel.cpp" />
     <ClCompile Include="Blockchain.cpp" />
+    <ClCompile Include="BlockchainOutput.cpp" />
+    <ClCompile Include="MerkleTree.cpp" />
     <ClCompile Include="mylib.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="MerkleTree.h" />
     <ClInclude Include="mylib.h" />
     <ClInclude Include="BlockchainModel.h" />
   </ItemGroup>

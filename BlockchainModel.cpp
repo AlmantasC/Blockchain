@@ -1,14 +1,15 @@
 #include "BlockchainModel.h"
 
+#include "MerkleTree.h"
 #include "mylib.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <future>
-#include <iomanip>
 #include <limits>
 #include <map>
+#include <ostream>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -200,39 +201,12 @@ std::string serializeHeader(const Block& block)
 
 bool calculateTransactionRoot(const std::vector<Transaction>& transactions, std::string& root)
 {
-	if (transactions.empty()) {
-		root = hash("");
-		return true;
-	}
-
-	std::vector<std::string> level;
-	level.reserve(transactions.size());
+	std::vector<std::string> transactionIds;
+	transactionIds.reserve(transactions.size());
 	for (const Transaction& transaction : transactions) {
-		std::string leafBytes;
-		if (!decodeDigest(transaction.id, leafBytes)) {
-			return false;
-		}
-		level.push_back(transaction.id);
+		transactionIds.push_back(transaction.id);
 	}
-
-	while (level.size() > 1) {
-		std::vector<std::string> parents;
-		parents.reserve((level.size() + 1) / 2);
-		for (std::size_t index = 0; index < level.size(); index += 2) {
-			const std::size_t rightIndex = std::min(index + 1, level.size() - 1);
-			std::string leftBytes;
-			std::string rightBytes;
-			if (!decodeDigest(level[index], leftBytes) ||
-				!decodeDigest(level[rightIndex], rightBytes)) {
-				return false;
-			}
-			parents.push_back(hash(leftBytes + rightBytes));
-		}
-		level = std::move(parents);
-	}
-
-	root = level.front();
-	return true;
+	return detail::calculateMerkleRoot(transactionIds, root);
 }
 
 bool hasLeadingZeroes(const std::string& value, unsigned count)
@@ -357,17 +331,12 @@ bool applyTransactions(const std::vector<Transaction>& transactions,
 	std::set<std::string> candidateTransactionIds = confirmedTransactionIds;
 	std::set<std::uint64_t> candidateSequences = confirmedSequences;
 	for (const Transaction& transaction : transactions) {
-		const std::int64_t beforeSupply = sumUtxos(candidateUtxos);
 		const TransactionApplyResult result = applyTransaction(transaction, knownUsers,
 			candidateUtxos, candidateTransactionIds, candidateSequences, reason);
 		if (result != TransactionApplyResult::applied) {
 			if (result == TransactionApplyResult::deferred) {
 				reason = "block contains a missing or already-spent transaction input";
 			}
-			return false;
-		}
-		if (sumUtxos(candidateUtxos) != beforeSupply) {
-			reason = "transaction changed the total UTXO supply";
 			return false;
 		}
 	}
@@ -1061,56 +1030,6 @@ bool runSelfTests(std::ostream& output)
 	output << (failures == 0 ? "All self-tests passed.\n" :
 			   std::to_string(failures) + " self-test(s) failed.\n");
 	return failures == 0;
-}
-
-void printRunSummary(std::ostream& output, const RunSummary& summary)
-{
-	output << "Simplified blockchain v0.21\n"
-		   << "Seed: 0x" << std::hex << GENERATION_SEED << std::dec << '\n'
-		   << "Users: " << summary.userCount << '\n'
-		   << "Generated transactions: " << summary.generatedTransactionCount << '\n'
-		   << "Accepted transactions: " << summary.acceptedTransactionCount << '\n'
-		   << "Rejected transactions: " << summary.rejectedTransactionCount << '\n'
-		   << "Remaining transactions: " << summary.remainingTransactionCount << '\n'
-		   << "Initial total supply: " << summary.initialSupply << '\n'
-		   << "Final total supply: " << summary.finalSupply << '\n'
-		   << "Genesis: fixed, empty, and exempt from proof of work\n\n";
-
-	for (const BlockSummary& block : summary.blocks) {
-		output << "Block " << block.height
-			   << " | transactions=" << block.transactionCount
-			   << " | prev_hash=" << block.previousHash
-			   << " | tx_root=" << block.transactionRoot
-			   << " | hash=" << block.hash
-			   << " | difficulty=" << block.difficulty
-			   << " | nonce=" << block.nonce
-			   << " | attempts=" << block.attempts
-			   << " | total_candidate_mining_ms=" << std::fixed << std::setprecision(3)
-			   << block.miningMilliseconds << '\n';
-		for (const CandidateSummary& candidate : block.candidates) {
-			output << "  Candidate " << candidate.index
-				   << " | transactions=" << candidate.transactionCount
-				   << " | prev_hash=" << candidate.previousHash
-				   << " | timestamp=" << candidate.timestamp
-				   << " | difficulty=" << candidate.difficulty
-				   << " | tx_root=" << candidate.transactionRoot
-				   << " | hash=" << candidate.hash
-				   << " | nonce=" << candidate.nonce
-				   << " | attempts=" << candidate.attempts
-				   << " | mining_ms=" << std::fixed << std::setprecision(3)
-				   << candidate.miningMilliseconds
-				   << " | valid=" << (candidate.valid ? "yes" : "no")
-				   << " | winner=" << (candidate.winner ? "yes" : "no");
-			if (!candidate.validationMessage.empty()) {
-				output << " | " << candidate.validationMessage;
-			}
-			output << '\n';
-		}
-	}
-
-	output << "\nAccepted blocks: " << summary.blocks.size()
-		   << "\nElapsed seconds: " << std::fixed << std::setprecision(3)
-		   << summary.elapsedSeconds << '\n';
 }
 
 }
