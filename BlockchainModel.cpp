@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <future>
 #include <iomanip>
 #include <limits>
 #include <map>
@@ -23,7 +24,7 @@ constexpr std::size_t TRANSACTION_COUNT = 10000;
 constexpr std::size_t MAX_TRANSACTIONS_PER_BLOCK = 100;
 constexpr std::size_t CANDIDATE_COUNT = 5;
 constexpr unsigned DIFFICULTY = 3;
-constexpr std::uint32_t BLOCK_VERSION = 2;
+constexpr std::uint32_t BLOCK_VERSION = 3;
 constexpr std::uint64_t GENERATION_SEED = 0x5EED0F1A5C0DE001ULL;
 constexpr std::uint64_t FIRST_TIMESTAMP = 1800000000ULL;
 constexpr std::int64_t MAX_GENERATED_AMOUNT = 1000;
@@ -547,9 +548,9 @@ std::string mine(Block& block)
 	return block.hash;
 }
 
-Block makeCandidateBlock(std::vector<Transaction> transactions,
-						 const std::string& previousHash,
-						 std::size_t height)
+Block prepareCandidateBlock(std::vector<Transaction> transactions,
+								const std::string& previousHash,
+								std::size_t height)
 {
 	Block candidate{ BLOCK_VERSION, previousHash,
 		FIRST_TIMESTAMP + static_cast<std::uint64_t>(height) * 60,
@@ -557,8 +558,29 @@ Block makeCandidateBlock(std::vector<Transaction> transactions,
 	if (!calculateTransactionRoot(candidate.transactions, candidate.transactionRoot)) {
 		throw std::runtime_error("Candidate transaction has an invalid ID encoding.");
 	}
+	return candidate;
+}
+
+Block makeCandidateBlock(std::vector<Transaction> transactions,
+							 const std::string& previousHash,
+							 std::size_t height)
+{
+	Block candidate = prepareCandidateBlock(std::move(transactions), previousHash, height);
 	mine(candidate);
 	return candidate;
+}
+
+void mineCandidates(std::vector<Block>& candidates)
+{
+	std::vector<std::future<void>> workers;
+	workers.reserve(candidates.size());
+	for (std::size_t index = 0; index < candidates.size(); ++index) {
+		Block* candidate = &candidates[index];
+		workers.push_back(std::async(std::launch::async, [candidate] { mine(*candidate); }));
+	}
+	for (std::future<void>& worker : workers) {
+		worker.get();
+	}
 }
 
 Block makeGenesisBlock()
@@ -724,7 +746,17 @@ RunSummary runSimulation()
 				continue;
 			}
 
-			Block candidate = makeCandidateBlock(std::move(selected), chain.back().hash, chain.size());
+			Block candidate = prepareCandidateBlock(std::move(selected), chain.back().hash, chain.size());
+			candidateSummaryIndexes.push_back(candidateSummaries.size());
+			candidateSummaries.push_back({ index + 1, candidate.transactions.size(),
+				candidate.previousHash, candidate.timestamp, candidate.difficulty,
+				candidate.transactionRoot, {}, 0, 0, 0.0, false, false, "mining pending" });
+			candidates.push_back(std::move(candidate));
+		}
+
+		mineCandidates(candidates);
+		for (std::size_t index = 0; index < candidates.size(); ++index) {
+			const Block& candidate = candidates[index];
 			UtxoSet candidateUtxos;
 			std::set<std::string> candidateTransactionIds;
 			std::set<std::uint64_t> candidateSequences;
@@ -734,13 +766,13 @@ RunSummary runSimulation()
 							 candidateUtxos, candidateTransactionIds, candidateSequences, reason)) {
 				throw std::runtime_error("Candidate block failed validation: " + reason);
 			}
-
-			candidateSummaryIndexes.push_back(candidateSummaries.size());
-			candidateSummaries.push_back({ index + 1, candidate.transactions.size(),
-				candidate.previousHash, candidate.timestamp, candidate.difficulty,
-				candidate.transactionRoot, candidate.hash, candidate.nonce, candidate.attempts,
-				candidate.miningMilliseconds, true, false, {} });
-			candidates.push_back(std::move(candidate));
+			CandidateSummary& summary = candidateSummaries[candidateSummaryIndexes[index]];
+			summary.hash = candidate.hash;
+			summary.nonce = candidate.nonce;
+			summary.attempts = candidate.attempts;
+			summary.miningMilliseconds = candidate.miningMilliseconds;
+			summary.valid = true;
+			summary.validationMessage.clear();
 		}
 
 		std::size_t winningCandidate = candidates.size();
@@ -919,8 +951,34 @@ bool runSelfTests(std::ostream& output)
 						   dependencySequences, reason) == TransactionApplyResult::applied &&
 		  sumUtxos(dependencyUtxos) == 110,
 		  "dependent transactions defer until their parent output is available");
+	std::mt19937_64 dependencyGenerator(17);
+	const std::vector<Transaction> selectedDependencies = selectCandidateTransactions(
+		{ child, parent }, users, initial, emptyIds, emptySequences, dependencyGenerator);
+	check(selectedDependencies.size() == 2 && selectedDependencies[0].id == parent.id &&
+		  selectedDependencies[1].id == child.id,
+		  "candidate selection retries deferred transactions after selecting their parent");
 
 	const Block genesis = makeGenesisBlock();
+	std::vector<Block> sequentialCandidates;
+	std::vector<Block> parallelCandidates;
+	for (const Transaction& transaction : merkleLeaves) {
+		sequentialCandidates.push_back(prepareCandidateBlock({ transaction }, genesis.hash, 1));
+		parallelCandidates.push_back(prepareCandidateBlock({ transaction }, genesis.hash, 1));
+	}
+	for (Block& candidate : sequentialCandidates) {
+		mine(candidate);
+	}
+	mineCandidates(parallelCandidates);
+	bool parallelMiningIsDeterministic = sequentialCandidates.size() == parallelCandidates.size();
+	for (std::size_t index = 0; index < sequentialCandidates.size(); ++index) {
+		parallelMiningIsDeterministic = parallelMiningIsDeterministic &&
+			sequentialCandidates[index].hash == parallelCandidates[index].hash &&
+			sequentialCandidates[index].nonce == parallelCandidates[index].nonce &&
+			sequentialCandidates[index].attempts == parallelCandidates[index].attempts;
+	}
+	check(parallelMiningIsDeterministic,
+		  "parallel candidate mining matches sequential proof-of-work results");
+
 	const Block candidateA = makeCandidateBlock({ valid }, genesis.hash, 1);
 	const Block candidateB = makeCandidateBlock({ secondSpend }, genesis.hash, 1);
 	UtxoSet candidateAUtxos;
@@ -998,7 +1056,7 @@ bool runSelfTests(std::ostream& output)
 	}
 	check(allBlocksHaveFiveCandidates, "each accepted block validates five candidates and selects one winner");
 	check(summary.initialSupply == summary.finalSupply,
-		"full-chain validation preserves the initial total balance");
+		"full-chain validation preserves the initial UTXO supply");
 
 	output << (failures == 0 ? "All self-tests passed.\n" :
 			   std::to_string(failures) + " self-test(s) failed.\n");
@@ -1007,15 +1065,15 @@ bool runSelfTests(std::ostream& output)
 
 void printRunSummary(std::ostream& output, const RunSummary& summary)
 {
-	output << "Simplified blockchain v0.2\n"
+	output << "Simplified blockchain v0.21\n"
 		   << "Seed: 0x" << std::hex << GENERATION_SEED << std::dec << '\n'
 		   << "Users: " << summary.userCount << '\n'
 		   << "Generated transactions: " << summary.generatedTransactionCount << '\n'
 		   << "Accepted transactions: " << summary.acceptedTransactionCount << '\n'
 		   << "Rejected transactions: " << summary.rejectedTransactionCount << '\n'
 		   << "Remaining transactions: " << summary.remainingTransactionCount << '\n'
-		   << "Initial total balance: " << summary.initialSupply << '\n'
-		   << "Final total balance: " << summary.finalSupply << '\n'
+		   << "Initial total supply: " << summary.initialSupply << '\n'
+		   << "Final total supply: " << summary.finalSupply << '\n'
 		   << "Genesis: fixed, empty, and exempt from proof of work\n\n";
 
 	for (const BlockSummary& block : summary.blocks) {
