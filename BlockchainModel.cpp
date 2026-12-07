@@ -21,8 +21,9 @@ namespace {
 constexpr std::size_t USER_COUNT = 1000;
 constexpr std::size_t TRANSACTION_COUNT = 10000;
 constexpr std::size_t MAX_TRANSACTIONS_PER_BLOCK = 100;
+constexpr std::size_t CANDIDATE_COUNT = 5;
 constexpr unsigned DIFFICULTY = 3;
-constexpr std::uint32_t BLOCK_VERSION = 1;
+constexpr std::uint32_t BLOCK_VERSION = 2;
 constexpr std::uint64_t GENERATION_SEED = 0x5EED0F1A5C0DE001ULL;
 constexpr std::uint64_t FIRST_TIMESTAMP = 1800000000ULL;
 constexpr std::int64_t MAX_GENERATED_AMOUNT = 1000;
@@ -302,6 +303,63 @@ std::vector<Transaction> generateTransactions(std::mt19937_64& generator,
 	return transactions;
 }
 
+std::vector<Transaction> selectCandidateTransactions(
+	const std::vector<Transaction>& pool,
+	const std::set<std::string>& knownUsers,
+	const Balances& confirmedBalances,
+	const std::set<std::string>& confirmedTransactionIds,
+	const std::set<std::uint64_t>& confirmedSequences,
+	std::mt19937_64& generator)
+{
+	std::vector<std::size_t> order(pool.size());
+	for (std::size_t index = 0; index < order.size(); ++index) {
+		order[index] = index;
+	}
+	std::shuffle(order.begin(), order.end(), generator);
+
+	Balances candidateBalances = confirmedBalances;
+	std::set<std::string> candidateIds = confirmedTransactionIds;
+	std::set<std::uint64_t> candidateSequences = confirmedSequences;
+	std::vector<Transaction> selected;
+	selected.reserve(std::min(pool.size(), MAX_TRANSACTIONS_PER_BLOCK));
+
+	for (const std::size_t index : order) {
+		if (selected.size() == MAX_TRANSACTIONS_PER_BLOCK) {
+			break;
+		}
+		const Transaction& transaction = pool[index];
+		if (transaction.sender == transaction.receiver || transaction.amount <= 0 ||
+			knownUsers.count(transaction.sender) == 0 || knownUsers.count(transaction.receiver) == 0 ||
+			transaction.id != hash(serializeTransaction(transaction.sender, transaction.receiver,
+				transaction.amount, transaction.sequence))) {
+			throw std::runtime_error("Transaction pool contains an invalid transaction.");
+		}
+		if (candidateIds.count(transaction.id) != 0 ||
+			candidateSequences.count(transaction.sequence) != 0) {
+			throw std::runtime_error("Transaction pool contains a confirmed or duplicate transaction.");
+		}
+
+		auto sender = candidateBalances.find(transaction.sender);
+		auto receiver = candidateBalances.find(transaction.receiver);
+		if (sender == candidateBalances.end() || receiver == candidateBalances.end()) {
+			throw std::runtime_error("Transaction pool references an unknown account.");
+		}
+		if (sender->second < transaction.amount) {
+			continue;
+		}
+		if (receiver->second > std::numeric_limits<std::int64_t>::max() - transaction.amount) {
+			throw std::runtime_error("Transaction would overflow a recipient balance.");
+		}
+
+		sender->second -= transaction.amount;
+		receiver->second += transaction.amount;
+		candidateIds.insert(transaction.id);
+		candidateSequences.insert(transaction.sequence);
+		selected.push_back(transaction);
+	}
+	return selected;
+}
+
 std::string mine(Block& block)
 {
 	if (block.difficulty > 64) {
@@ -325,6 +383,20 @@ std::string mine(Block& block)
 	const auto stop = std::chrono::steady_clock::now();
 	block.miningMilliseconds = std::chrono::duration<double, std::milli>(stop - start).count();
 	return block.hash;
+}
+
+Block makeCandidateBlock(std::vector<Transaction> transactions,
+						 const std::string& previousHash,
+						 std::size_t height)
+{
+	Block candidate{ BLOCK_VERSION, previousHash,
+		FIRST_TIMESTAMP + static_cast<std::uint64_t>(height) * 60,
+		{}, 0, DIFFICULTY, {}, std::move(transactions), 0, 0.0 };
+	if (!calculateTransactionRoot(candidate.transactions, candidate.transactionRoot)) {
+		throw std::runtime_error("Candidate transaction has an invalid ID encoding.");
+	}
+	mine(candidate);
+	return candidate;
 }
 
 Block makeGenesisBlock()
@@ -431,15 +503,22 @@ bool verifyChain(const std::vector<Block>& chain,
 	return true;
 }
 
-std::vector<BlockSummary> summarizeBlocks(const std::vector<Block>& chain)
+std::vector<BlockSummary> summarizeBlocks(
+	const std::vector<Block>& chain,
+	const std::vector<std::vector<CandidateSummary>>& candidatesByBlock)
 {
 	std::vector<BlockSummary> summaries;
 	summaries.reserve(chain.size() - 1);
 	for (std::size_t index = 1; index < chain.size(); ++index) {
 		const Block& block = chain[index];
+		const std::vector<CandidateSummary>& candidates = candidatesByBlock[index - 1];
+		double totalMiningMilliseconds = 0.0;
+		for (const CandidateSummary& candidate : candidates) {
+			totalMiningMilliseconds += candidate.miningMilliseconds;
+		}
 		summaries.push_back({ index, block.transactions.size(), block.previousHash,
 							  block.transactionRoot, block.hash, block.timestamp, block.nonce,
-							  block.attempts, block.difficulty, block.miningMilliseconds });
+							  block.attempts, block.difficulty, totalMiningMilliseconds, candidates });
 	}
 	return summaries;
 }
@@ -461,38 +540,84 @@ RunSummary runSimulation()
 	Balances confirmedBalances = initialBalances;
 	std::set<std::string> confirmedTransactionIds;
 	std::set<std::uint64_t> confirmedSequences;
-	std::size_t nextTransaction = 0;
+	std::vector<Transaction> pool = transactions;
+	std::vector<std::vector<CandidateSummary>> candidatesByBlock;
 
-	while (nextTransaction < transactions.size()) {
-		const std::size_t count = std::min(MAX_TRANSACTIONS_PER_BLOCK,
-										   transactions.size() - nextTransaction);
-		std::vector<Transaction> candidateTransactions(
-			transactions.begin() + static_cast<std::ptrdiff_t>(nextTransaction),
-			transactions.begin() + static_cast<std::ptrdiff_t>(nextTransaction + count));
+	while (!pool.empty()) {
+		std::vector<Block> candidates;
+		candidates.reserve(CANDIDATE_COUNT);
+		std::vector<std::size_t> candidateSummaryIndexes;
+		candidateSummaryIndexes.reserve(CANDIDATE_COUNT);
+		std::vector<CandidateSummary> candidateSummaries;
+		candidateSummaries.reserve(CANDIDATE_COUNT);
 
-		Block candidate{ BLOCK_VERSION, chain.back().hash,
-						 FIRST_TIMESTAMP + static_cast<std::uint64_t>(chain.size()) * 60,
-						 {}, 0, DIFFICULTY, {}, std::move(candidateTransactions), 0, 0.0 };
-		if (!calculateTransactionRoot(candidate.transactions, candidate.transactionRoot)) {
-			throw std::runtime_error("Generated transaction has an invalid ID encoding.");
+		for (std::size_t index = 0; index < CANDIDATE_COUNT; ++index) {
+			std::vector<Transaction> selected = selectCandidateTransactions(
+				pool, knownUsers, confirmedBalances, confirmedTransactionIds,
+				confirmedSequences, generator);
+			if (selected.empty()) {
+				candidateSummaries.push_back({ index + 1, 0, chain.back().hash,
+					FIRST_TIMESTAMP + static_cast<std::uint64_t>(chain.size()) * 60,
+					DIFFICULTY, {}, {}, 0, 0, 0.0, false, false,
+					"no currently spendable transactions" });
+				continue;
+			}
+
+			Block candidate = makeCandidateBlock(std::move(selected), chain.back().hash, chain.size());
+			Balances candidateBalances;
+			std::set<std::string> candidateTransactionIds;
+			std::set<std::uint64_t> candidateSequences;
+			std::string reason;
+			if (!verifyBlock(candidate, chain.back(), chain.size(), knownUsers,
+						 confirmedBalances, confirmedTransactionIds, confirmedSequences,
+						 candidateBalances, candidateTransactionIds, candidateSequences, reason)) {
+				throw std::runtime_error("Candidate block failed validation: " + reason);
+			}
+
+			candidateSummaryIndexes.push_back(candidateSummaries.size());
+			candidateSummaries.push_back({ index + 1, candidate.transactions.size(),
+				candidate.previousHash, candidate.timestamp, candidate.difficulty,
+				candidate.transactionRoot, candidate.hash, candidate.nonce, candidate.attempts,
+				candidate.miningMilliseconds, true, false, {} });
+			candidates.push_back(std::move(candidate));
 		}
-		mine(candidate);
 
+		std::size_t winningCandidate = candidates.size();
+		for (std::size_t index = 0; index < candidates.size(); ++index) {
+			if (winningCandidate == candidates.size() ||
+				candidates[index].hash < candidates[winningCandidate].hash) {
+				winningCandidate = index;
+			}
+		}
+		if (winningCandidate == candidates.size()) {
+			break;
+		}
+
+		const Block& winner = candidates[winningCandidate];
 		Balances updatedBalances;
 		std::set<std::string> updatedTransactionIds;
 		std::set<std::uint64_t> updatedSequences;
 		std::string reason;
-		if (!verifyBlock(candidate, chain.back(), chain.size(), knownUsers,
+		if (!verifyBlock(winner, chain.back(), chain.size(), knownUsers,
 						 confirmedBalances, confirmedTransactionIds, confirmedSequences,
 						 updatedBalances, updatedTransactionIds, updatedSequences, reason)) {
-			throw std::runtime_error("Mined block failed validation: " + reason);
+			throw std::runtime_error("Winning candidate failed final validation: " + reason);
 		}
+
+		candidateSummaries[candidateSummaryIndexes[winningCandidate]].winner = true;
+		std::set<std::string> includedTransactionIds;
+		for (const Transaction& transaction : winner.transactions) {
+			includedTransactionIds.insert(transaction.id);
+		}
+		pool.erase(std::remove_if(pool.begin(), pool.end(), [&includedTransactionIds](const Transaction& transaction) {
+			return includedTransactionIds.count(transaction.id) != 0;
+		}), pool.end());
 
 		confirmedBalances = std::move(updatedBalances);
 		confirmedTransactionIds = std::move(updatedTransactionIds);
 		confirmedSequences = std::move(updatedSequences);
-		chain.push_back(std::move(candidate));
-		nextTransaction += count;
+		chain.push_back(std::move(candidates[winningCandidate]));
+		candidatesByBlock.push_back(std::move(candidateSummaries));
 	}
 
 	Balances verifiedBalances;
@@ -507,8 +632,8 @@ RunSummary runSimulation()
 
 	const auto stop = std::chrono::steady_clock::now();
 	return { users.size(), transactions.size(), confirmedTransactionIds.size(), 0,
-			 transactions.size() - confirmedTransactionIds.size(), initialSupply, finalSupply,
-			 std::chrono::duration<double>(stop - start).count(), summarizeBlocks(chain) };
+			 pool.size(), initialSupply, finalSupply,
+			 std::chrono::duration<double>(stop - start).count(), summarizeBlocks(chain, candidatesByBlock) };
 }
 
 bool runSelfTests(std::ostream& output)
@@ -592,8 +717,45 @@ bool runSelfTests(std::ostream& output)
 	Transaction tampered = valid;
 	++tampered.amount;
 	check(!applyTransactions({ tampered }, users, initial, emptyIds, emptySequences,
-							 updated, updatedIds, updatedSequences, reason),
+								 updated, updatedIds, updatedSequences, reason),
 		  "transaction field tampering is rejected by the transaction ID check");
+
+	const Block genesis = makeGenesisBlock();
+	const Block candidateA = makeCandidateBlock({ valid }, genesis.hash, 1);
+	const Block candidateB = makeCandidateBlock({ secondSpend }, genesis.hash, 1);
+	Balances candidateABalances;
+	Balances candidateBBalances;
+	std::set<std::string> candidateAIds;
+	std::set<std::string> candidateBIds;
+	std::set<std::uint64_t> candidateASequences;
+	std::set<std::uint64_t> candidateBSequences;
+	const bool candidateAValid = verifyBlock(candidateA, genesis, 1, users, initial,
+		emptyIds, emptySequences, candidateABalances, candidateAIds, candidateASequences, reason);
+	const bool candidateBValid = verifyBlock(candidateB, genesis, 1, users, initial,
+		emptyIds, emptySequences, candidateBBalances, candidateBIds, candidateBSequences, reason);
+	check(candidateAValid && candidateBValid && candidateA.previousHash == candidateB.previousHash &&
+		candidateA.timestamp == candidateB.timestamp && initial.at("alice") == 100 &&
+		candidateAIds != candidateBIds,
+		"competing candidates validate from the same confirmed state without cross-applying balances");
+
+	Block tamperedBlock = candidateA;
+	++tamperedBlock.transactions.front().amount;
+	Balances rejectedBalances;
+	std::set<std::string> rejectedIds;
+	std::set<std::uint64_t> rejectedSequences;
+	check(!verifyBlock(tamperedBlock, genesis, 1, users, initial, emptyIds, emptySequences,
+		rejectedBalances, rejectedIds, rejectedSequences, reason),
+		"block transaction tampering is rejected when its Merkle root no longer matches");
+	Block incorrectLink = candidateA;
+	incorrectLink.previousHash = hash("unrelated previous block");
+	check(!verifyBlock(incorrectLink, genesis, 1, users, initial, emptyIds, emptySequences,
+		rejectedBalances, rejectedIds, rejectedSequences, reason),
+		"a candidate with an incorrect previous-block link is rejected");
+
+	Block duplicateBlock = makeCandidateBlock({ valid, valid }, genesis.hash, 1);
+	check(!verifyBlock(duplicateBlock, genesis, 1, users, initial, emptyIds, emptySequences,
+		rejectedBalances, rejectedIds, rejectedSequences, reason),
+		"duplicate transactions in a candidate block are rejected");
 
 	Block proof{ BLOCK_VERSION, std::string(64, '0'), FIRST_TIMESTAMP + 60,
 				 hash(""), 0, 1, {}, {}, 0, 0.0 };
@@ -609,12 +771,34 @@ bool runSelfTests(std::ostream& output)
 	const RunSummary summary = runSimulation();
 	check(summary.userCount == USER_COUNT && summary.generatedTransactionCount == TRANSACTION_COUNT,
 		  "simulation generates the specified user and transaction counts");
-	check(summary.blocks.size() == TRANSACTION_COUNT / MAX_TRANSACTIONS_PER_BLOCK &&
-		  summary.acceptedTransactionCount == TRANSACTION_COUNT &&
-		  summary.rejectedTransactionCount == 0 && summary.remainingTransactionCount == 0,
-		  "simulation accepts all valid transactions into complete blocks");
+	check(summary.blocks.size() >= TRANSACTION_COUNT / MAX_TRANSACTIONS_PER_BLOCK &&
+		summary.acceptedTransactionCount == TRANSACTION_COUNT &&
+		summary.rejectedTransactionCount == 0 && summary.remainingTransactionCount == 0,
+		"five-candidate simulation eventually accepts every valid transaction");
+	bool allBlocksHaveFiveCandidates = !summary.blocks.empty();
+	for (const BlockSummary& block : summary.blocks) {
+		std::size_t winners = 0;
+		std::string lowestCandidateHash;
+		for (const CandidateSummary& candidate : block.candidates) {
+			winners += candidate.winner ? 1U : 0U;
+			allBlocksHaveFiveCandidates = allBlocksHaveFiveCandidates && candidate.valid &&
+				candidate.transactionCount > 0 && candidate.transactionCount <= MAX_TRANSACTIONS_PER_BLOCK &&
+				candidate.previousHash == block.previousHash && candidate.timestamp == block.timestamp &&
+				candidate.difficulty == block.difficulty && hasLeadingZeroes(candidate.hash, DIFFICULTY);
+			if (lowestCandidateHash.empty() || candidate.hash < lowestCandidateHash) {
+				lowestCandidateHash = candidate.hash;
+			}
+		}
+		const auto winningSummary = std::find_if(block.candidates.begin(), block.candidates.end(),
+			[](const CandidateSummary& candidate) { return candidate.winner; });
+		allBlocksHaveFiveCandidates = allBlocksHaveFiveCandidates &&
+			block.candidates.size() == CANDIDATE_COUNT && winners == 1 &&
+			winningSummary != block.candidates.end() && winningSummary->hash == lowestCandidateHash &&
+			winningSummary->hash == block.hash;
+	}
+	check(allBlocksHaveFiveCandidates, "each accepted block validates five candidates and selects one winner");
 	check(summary.initialSupply == summary.finalSupply,
-		  "full-chain validation preserves the initial total balance");
+		"full-chain validation preserves the initial total balance");
 
 	output << (failures == 0 ? "All self-tests passed.\n" :
 			   std::to_string(failures) + " self-test(s) failed.\n");
@@ -623,7 +807,7 @@ bool runSelfTests(std::ostream& output)
 
 void printRunSummary(std::ostream& output, const RunSummary& summary)
 {
-	output << "Simplified blockchain v0.1\n"
+	output << "Simplified blockchain v0.2\n"
 		   << "Seed: 0x" << std::hex << GENERATION_SEED << std::dec << '\n'
 		   << "Users: " << summary.userCount << '\n'
 		   << "Generated transactions: " << summary.generatedTransactionCount << '\n'
@@ -643,8 +827,27 @@ void printRunSummary(std::ostream& output, const RunSummary& summary)
 			   << " | difficulty=" << block.difficulty
 			   << " | nonce=" << block.nonce
 			   << " | attempts=" << block.attempts
-			   << " | mining_ms=" << std::fixed << std::setprecision(3)
+			   << " | total_candidate_mining_ms=" << std::fixed << std::setprecision(3)
 			   << block.miningMilliseconds << '\n';
+		for (const CandidateSummary& candidate : block.candidates) {
+			output << "  Candidate " << candidate.index
+				   << " | transactions=" << candidate.transactionCount
+				   << " | prev_hash=" << candidate.previousHash
+				   << " | timestamp=" << candidate.timestamp
+				   << " | difficulty=" << candidate.difficulty
+				   << " | tx_root=" << candidate.transactionRoot
+				   << " | hash=" << candidate.hash
+				   << " | nonce=" << candidate.nonce
+				   << " | attempts=" << candidate.attempts
+				   << " | mining_ms=" << std::fixed << std::setprecision(3)
+				   << candidate.miningMilliseconds
+				   << " | valid=" << (candidate.valid ? "yes" : "no")
+				   << " | winner=" << (candidate.winner ? "yes" : "no");
+			if (!candidate.validationMessage.empty()) {
+				output << " | " << candidate.validationMessage;
+			}
+			output << '\n';
+		}
 	}
 
 	output << "\nAccepted blocks: " << summary.blocks.size()

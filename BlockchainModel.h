@@ -8,6 +8,22 @@
 
 namespace blockchain {
 
+struct CandidateSummary {
+	std::size_t index;
+	std::size_t transactionCount;
+	std::string previousHash;
+	std::uint64_t timestamp;
+	unsigned difficulty;
+	std::string transactionRoot;
+	std::string hash;
+	std::uint64_t nonce;
+	std::uint64_t attempts;
+	double miningMilliseconds;
+	bool valid;
+	bool winner;
+	std::string validationMessage;
+};
+
 struct BlockSummary {
 	std::size_t height;
 	std::size_t transactionCount;
@@ -19,6 +35,7 @@ struct BlockSummary {
 	std::uint64_t attempts;
 	unsigned difficulty;
 	double miningMilliseconds;
+	std::vector<CandidateSummary> candidates;
 };
 
 struct RunSummary {
