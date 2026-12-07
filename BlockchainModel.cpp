@@ -34,11 +34,26 @@ struct User {
 	std::int64_t initialBalance;
 };
 
+struct TransactionInput {
+	std::string transactionId;
+	std::uint32_t outputIndex;
+};
+
+struct TransactionOutput {
+	std::string recipient;
+	std::int64_t amount;
+
+	bool operator==(const TransactionOutput& other) const
+	{
+		return recipient == other.recipient && amount == other.amount;
+	}
+};
+
 struct Transaction {
 	std::string sender;
-	std::string receiver;
-	std::int64_t amount;
 	std::uint64_t sequence;
+	std::vector<TransactionInput> inputs;
+	std::vector<TransactionOutput> outputs;
 	std::string id;
 };
 
@@ -57,22 +72,93 @@ struct Block {
 
 using Balances = std::map<std::string, std::int64_t>;
 
+struct Outpoint {
+	std::string transactionId;
+	std::uint32_t outputIndex;
+
+	bool operator<(const Outpoint& other) const
+	{
+		return transactionId < other.transactionId ||
+			(transactionId == other.transactionId && outputIndex < other.outputIndex);
+	}
+
+	bool operator==(const Outpoint& other) const
+	{
+		return transactionId == other.transactionId && outputIndex == other.outputIndex;
+	}
+};
+
+using UtxoSet = std::map<Outpoint, TransactionOutput>;
+
 std::string serializeTransaction(const std::string& sender,
-								 const std::string& receiver,
-								 std::int64_t amount,
+								 const std::vector<TransactionInput>& inputs,
+								 const std::vector<TransactionOutput>& outputs,
 								 std::uint64_t sequence)
 {
-	return sender + "|" + receiver + "|" + std::to_string(amount) + "|" + std::to_string(sequence);
+	std::string serialized = sender + "|" + std::to_string(sequence) + "|" +
+		std::to_string(inputs.size());
+	for (const TransactionInput& input : inputs) {
+		serialized += "|" + input.transactionId + ":" + std::to_string(input.outputIndex);
+	}
+	serialized += "|" + std::to_string(outputs.size());
+	for (const TransactionOutput& output : outputs) {
+		serialized += "|" + output.recipient + ":" + std::to_string(output.amount);
+	}
+	return serialized;
 }
 
 Transaction makeTransaction(const std::string& sender,
-								 const std::string& receiver,
-								 std::int64_t amount,
+								 std::vector<TransactionInput> inputs,
+								 std::vector<TransactionOutput> outputs,
 								 std::uint64_t sequence)
 {
-	Transaction transaction{ sender, receiver, amount, sequence, {} };
-	transaction.id = hash(serializeTransaction(sender, receiver, amount, sequence));
+	Transaction transaction{ sender, sequence, std::move(inputs), std::move(outputs), {} };
+	transaction.id = hash(serializeTransaction(sender, transaction.inputs,
+		transaction.outputs, sequence));
 	return transaction;
+}
+
+std::string genesisTransactionId(const std::string& publicKey)
+{
+	return hash("genesis-utxo|" + std::to_string(GENERATION_SEED) + "|" + publicKey);
+}
+
+UtxoSet initialUtxoSet(const std::vector<User>& users)
+{
+	UtxoSet utxos;
+	for (const User& user : users) {
+		const Outpoint outpoint{ genesisTransactionId(user.publicKey), 0 };
+		if (!utxos.emplace(outpoint, TransactionOutput{ user.publicKey, user.initialBalance }).second) {
+			throw std::runtime_error("Generated duplicate genesis UTXO.");
+		}
+	}
+	return utxos;
+}
+
+Balances balancesFromUtxos(const UtxoSet& utxos)
+{
+	Balances balances;
+	for (const auto& entry : utxos) {
+		std::int64_t& balance = balances[entry.second.recipient];
+		if (entry.second.amount < 0 ||
+			balance > std::numeric_limits<std::int64_t>::max() - entry.second.amount) {
+			throw std::runtime_error("UTXO balance is negative or exceeds the supported range.");
+		}
+		balance += entry.second.amount;
+	}
+	return balances;
+}
+
+std::int64_t sumUtxos(const UtxoSet& utxos)
+{
+	std::int64_t total = 0;
+	for (const auto& entry : utxos) {
+		if (entry.second.amount < 0 || total > std::numeric_limits<std::int64_t>::max() - entry.second.amount) {
+			throw std::runtime_error("UTXO total is negative or exceeds the supported range.");
+		}
+		total += entry.second.amount;
+	}
+	return total;
 }
 
 int hexDigit(char value)
@@ -163,65 +249,130 @@ bool verifyProof(const Block& block)
 		hasLeadingZeroes(block.hash, block.difficulty);
 }
 
-std::int64_t sumBalances(const Balances& balances)
+enum class TransactionApplyResult {
+	applied,
+	deferred,
+	invalid
+};
+
+TransactionApplyResult applyTransaction(const Transaction& transaction,
+										const std::set<std::string>& knownUsers,
+										UtxoSet& utxos,
+										std::set<std::string>& transactionIds,
+										std::set<std::uint64_t>& sequences,
+										std::string& reason)
 {
-	std::int64_t total = 0;
-	for (const auto& entry : balances) {
-		if (entry.second < 0 || total > std::numeric_limits<std::int64_t>::max() - entry.second) {
-			throw std::runtime_error("Balance total is negative or exceeds the supported range.");
-		}
-		total += entry.second;
+	if (transaction.sender.empty() || knownUsers.count(transaction.sender) == 0 ||
+		transaction.inputs.empty() || transaction.outputs.empty()) {
+		reason = "transaction has an unknown sender or empty inputs/outputs";
+		return TransactionApplyResult::invalid;
 	}
-	return total;
+	if (transaction.id != hash(serializeTransaction(transaction.sender, transaction.inputs,
+		transaction.outputs, transaction.sequence))) {
+		reason = "transaction ID does not match its fields";
+		return TransactionApplyResult::invalid;
+	}
+	if (transactionIds.count(transaction.id) != 0 || sequences.count(transaction.sequence) != 0) {
+		reason = "duplicate transaction ID or sequence";
+		return TransactionApplyResult::invalid;
+	}
+
+	std::set<Outpoint> uniqueInputs;
+	std::vector<UtxoSet::const_iterator> spentOutputs;
+	spentOutputs.reserve(transaction.inputs.size());
+	std::int64_t inputTotal = 0;
+	for (const TransactionInput& input : transaction.inputs) {
+		const Outpoint outpoint{ input.transactionId, input.outputIndex };
+		if (!uniqueInputs.insert(outpoint).second) {
+			reason = "transaction spends the same outpoint more than once";
+			return TransactionApplyResult::invalid;
+		}
+		const auto found = utxos.find(outpoint);
+		if (found == utxos.end()) {
+			reason = "transaction input is not currently unspent";
+			return TransactionApplyResult::deferred;
+		}
+		if (found->second.recipient != transaction.sender || found->second.amount <= 0 ||
+			inputTotal > std::numeric_limits<std::int64_t>::max() - found->second.amount) {
+			reason = "transaction input is not owned by its sender or exceeds the supported range";
+			return TransactionApplyResult::invalid;
+		}
+		inputTotal += found->second.amount;
+		spentOutputs.push_back(found);
+	}
+
+	std::int64_t outputTotal = 0;
+	std::size_t paymentOutputs = 0;
+	std::size_t changeOutputs = 0;
+	for (const TransactionOutput& output : transaction.outputs) {
+		if (output.amount <= 0 || knownUsers.count(output.recipient) == 0 ||
+			outputTotal > std::numeric_limits<std::int64_t>::max() - output.amount) {
+			reason = "transaction has an invalid recipient or output amount";
+			return TransactionApplyResult::invalid;
+		}
+		outputTotal += output.amount;
+		if (output.recipient == transaction.sender) {
+			++changeOutputs;
+		}
+		else {
+			++paymentOutputs;
+		}
+	}
+	if (inputTotal != outputTotal || paymentOutputs != 1 || changeOutputs > 1) {
+		reason = "transaction inputs and outputs do not balance or transfer exactly once";
+		return TransactionApplyResult::invalid;
+	}
+
+	for (std::size_t index = 0; index < transaction.outputs.size(); ++index) {
+		const Outpoint outpoint{ transaction.id, static_cast<std::uint32_t>(index) };
+		if (utxos.count(outpoint) != 0) {
+			reason = "transaction creates an outpoint that already exists";
+			return TransactionApplyResult::invalid;
+		}
+	}
+	for (const auto& spentOutput : spentOutputs) {
+		utxos.erase(spentOutput->first);
+	}
+	for (std::size_t index = 0; index < transaction.outputs.size(); ++index) {
+		const Outpoint outpoint{ transaction.id, static_cast<std::uint32_t>(index) };
+		utxos.emplace(outpoint, transaction.outputs[index]);
+	}
+	transactionIds.insert(transaction.id);
+	sequences.insert(transaction.sequence);
+	return TransactionApplyResult::applied;
 }
 
 bool applyTransactions(const std::vector<Transaction>& transactions,
 					   const std::set<std::string>& knownUsers,
-					   const Balances& confirmedBalances,
+					   const UtxoSet& confirmedUtxos,
 					   const std::set<std::string>& confirmedTransactionIds,
 					   const std::set<std::uint64_t>& confirmedSequences,
-					   Balances& resultingBalances,
-					   std::set<std::string>& resultingTransactionIds,
-					   std::set<std::uint64_t>& resultingSequences,
-					   std::string& reason)
+				   UtxoSet& resultingUtxos,
+				   std::set<std::string>& resultingTransactionIds,
+				   std::set<std::uint64_t>& resultingSequences,
+				   std::string& reason)
 {
-	resultingBalances = confirmedBalances;
-	resultingTransactionIds = confirmedTransactionIds;
-	resultingSequences = confirmedSequences;
-
+	UtxoSet candidateUtxos = confirmedUtxos;
+	std::set<std::string> candidateTransactionIds = confirmedTransactionIds;
+	std::set<std::uint64_t> candidateSequences = confirmedSequences;
 	for (const Transaction& transaction : transactions) {
-		if (transaction.sender == transaction.receiver || transaction.amount <= 0 ||
-			knownUsers.count(transaction.sender) == 0 || knownUsers.count(transaction.receiver) == 0) {
-			reason = "invalid sender, receiver, or amount";
+		const std::int64_t beforeSupply = sumUtxos(candidateUtxos);
+		const TransactionApplyResult result = applyTransaction(transaction, knownUsers,
+			candidateUtxos, candidateTransactionIds, candidateSequences, reason);
+		if (result != TransactionApplyResult::applied) {
+			if (result == TransactionApplyResult::deferred) {
+				reason = "block contains a missing or already-spent transaction input";
+			}
 			return false;
 		}
-		if (transaction.id != hash(serializeTransaction(transaction.sender,
-														transaction.receiver,
-														transaction.amount,
-														transaction.sequence))) {
-			reason = "transaction ID does not match its fields";
+		if (sumUtxos(candidateUtxos) != beforeSupply) {
+			reason = "transaction changed the total UTXO supply";
 			return false;
 		}
-		if (resultingTransactionIds.count(transaction.id) != 0 ||
-			resultingSequences.count(transaction.sequence) != 0) {
-			reason = "duplicate transaction ID or sequence";
-			return false;
-		}
-
-		auto sender = resultingBalances.find(transaction.sender);
-		auto receiver = resultingBalances.find(transaction.receiver);
-		if (sender == resultingBalances.end() || receiver == resultingBalances.end() ||
-			sender->second < transaction.amount ||
-			receiver->second > std::numeric_limits<std::int64_t>::max() - transaction.amount) {
-			reason = "unknown balance, insufficient funds, or balance overflow";
-			return false;
-		}
-
-		sender->second -= transaction.amount;
-		receiver->second += transaction.amount;
-		resultingTransactionIds.insert(transaction.id);
-		resultingSequences.insert(transaction.sequence);
 	}
+	resultingUtxos = std::move(candidateUtxos);
+	resultingTransactionIds = std::move(candidateTransactionIds);
+	resultingSequences = std::move(candidateSequences);
 	return true;
 }
 
@@ -239,17 +390,6 @@ std::vector<User> generateUsers(std::mt19937_64& generator)
 	return users;
 }
 
-Balances balancesFor(const std::vector<User>& users)
-{
-	Balances balances;
-	for (const User& user : users) {
-		if (!balances.emplace(user.publicKey, user.initialBalance).second) {
-			throw std::runtime_error("Generated duplicate public key.");
-		}
-	}
-	return balances;
-}
-
 std::set<std::string> userKeysFor(const std::vector<User>& users)
 {
 	std::set<std::string> keys;
@@ -260,16 +400,19 @@ std::set<std::string> userKeysFor(const std::vector<User>& users)
 }
 
 std::vector<Transaction> generateTransactions(std::mt19937_64& generator,
-											  const std::vector<User>& users,
-											  const Balances& initialBalances)
+												  const std::vector<User>& users,
+												  const UtxoSet& initialUtxos)
 {
 	std::vector<Transaction> transactions;
 	transactions.reserve(TRANSACTION_COUNT);
-	Balances generationBalances = initialBalances;
+	Balances generationBalances = balancesFromUtxos(initialUtxos);
+	UtxoSet generationUtxos = initialUtxos;
+	std::map<std::string, std::vector<Outpoint>> outputsByOwner;
 	std::vector<std::string> publicKeys;
 	publicKeys.reserve(users.size());
 	for (const User& user : users) {
 		publicKeys.push_back(user.publicKey);
+		outputsByOwner[user.publicKey].push_back({ genesisTransactionId(user.publicKey), 0 });
 	}
 
 	for (std::size_t index = 0; index < TRANSACTION_COUNT; ++index) {
@@ -278,27 +421,58 @@ std::vector<Transaction> generateTransactions(std::mt19937_64& generator,
 		while (generationBalances.at(publicKeys[senderIndex]) == 0) {
 			senderIndex = chooseUser(generator);
 		}
-
 		std::size_t receiverIndex = chooseUser(generator);
 		while (receiverIndex == senderIndex) {
 			receiverIndex = chooseUser(generator);
 		}
 
 		const std::int64_t maximumAmount = std::min(generationBalances.at(publicKeys[senderIndex]),
-													 MAX_GENERATED_AMOUNT);
+														 MAX_GENERATED_AMOUNT);
 		std::uniform_int_distribution<std::int64_t> chooseAmount(1, maximumAmount);
 		const std::int64_t amount = chooseAmount(generator);
 		const std::uint64_t sequence = static_cast<std::uint64_t>(index + 1);
-		Transaction transaction = makeTransaction(publicKeys[senderIndex],
-												  publicKeys[receiverIndex],
-												  amount,
-												  sequence);
-		generationBalances[transaction.sender] -= amount;
-		generationBalances[transaction.receiver] += amount;
+		const std::string& sender = publicKeys[senderIndex];
+		const std::string& receiver = publicKeys[receiverIndex];
+
+		std::vector<TransactionInput> inputs;
+		std::int64_t inputTotal = 0;
+		for (const Outpoint& outpoint : outputsByOwner.at(sender)) {
+			const auto unspent = generationUtxos.find(outpoint);
+			if (unspent == generationUtxos.end()) {
+				continue;
+			}
+			inputs.push_back({ outpoint.transactionId, outpoint.outputIndex });
+			inputTotal += unspent->second.amount;
+			if (inputTotal >= amount) {
+				break;
+			}
+		}
+		if (inputTotal < amount) {
+			throw std::runtime_error("Generated sender balance has no matching spendable UTXOs.");
+		}
+
+		std::vector<TransactionOutput> outputs{ { receiver, amount } };
+		const std::int64_t change = inputTotal - amount;
+		if (change > 0) {
+			outputs.push_back({ sender, change });
+		}
+		Transaction transaction = makeTransaction(sender, std::move(inputs), std::move(outputs), sequence);
+		for (const TransactionInput& input : transaction.inputs) {
+			generationUtxos.erase({ input.transactionId, input.outputIndex });
+		}
+		for (std::size_t outputIndex = 0; outputIndex < transaction.outputs.size(); ++outputIndex) {
+			const Outpoint outpoint{ transaction.id, static_cast<std::uint32_t>(outputIndex) };
+			if (!generationUtxos.emplace(outpoint, transaction.outputs[outputIndex]).second) {
+				throw std::runtime_error("Generated duplicate transaction output.");
+			}
+			outputsByOwner[transaction.outputs[outputIndex].recipient].push_back(outpoint);
+		}
+		generationBalances[sender] -= amount;
+		generationBalances[receiver] += amount;
 		transactions.push_back(std::move(transaction));
 	}
-	if (sumBalances(generationBalances) != sumBalances(initialBalances)) {
-		throw std::runtime_error("Transaction generation changed the total balance.");
+	if (sumUtxos(generationUtxos) != sumUtxos(initialUtxos)) {
+		throw std::runtime_error("Transaction generation changed the total UTXO supply.");
 	}
 	return transactions;
 }
@@ -306,7 +480,7 @@ std::vector<Transaction> generateTransactions(std::mt19937_64& generator,
 std::vector<Transaction> selectCandidateTransactions(
 	const std::vector<Transaction>& pool,
 	const std::set<std::string>& knownUsers,
-	const Balances& confirmedBalances,
+	const UtxoSet& confirmedUtxos,
 	const std::set<std::string>& confirmedTransactionIds,
 	const std::set<std::uint64_t>& confirmedSequences,
 	std::mt19937_64& generator)
@@ -317,45 +491,33 @@ std::vector<Transaction> selectCandidateTransactions(
 	}
 	std::shuffle(order.begin(), order.end(), generator);
 
-	Balances candidateBalances = confirmedBalances;
+	UtxoSet candidateUtxos = confirmedUtxos;
 	std::set<std::string> candidateIds = confirmedTransactionIds;
 	std::set<std::uint64_t> candidateSequences = confirmedSequences;
+	std::vector<bool> processed(pool.size(), false);
 	std::vector<Transaction> selected;
 	selected.reserve(std::min(pool.size(), MAX_TRANSACTIONS_PER_BLOCK));
 
-	for (const std::size_t index : order) {
-		if (selected.size() == MAX_TRANSACTIONS_PER_BLOCK) {
-			break;
+	bool madeProgress = true;
+	while (madeProgress && selected.size() < MAX_TRANSACTIONS_PER_BLOCK) {
+		madeProgress = false;
+		for (const std::size_t index : order) {
+			if (processed[index] || selected.size() == MAX_TRANSACTIONS_PER_BLOCK) {
+				continue;
+			}
+			std::string reason;
+			const TransactionApplyResult result = applyTransaction(pool[index], knownUsers,
+				candidateUtxos, candidateIds, candidateSequences, reason);
+			if (result == TransactionApplyResult::invalid) {
+				throw std::runtime_error("Transaction pool contains an invalid transaction: " + reason);
+			}
+			if (result == TransactionApplyResult::deferred) {
+				continue;
+			}
+			processed[index] = true;
+			selected.push_back(pool[index]);
+			madeProgress = true;
 		}
-		const Transaction& transaction = pool[index];
-		if (transaction.sender == transaction.receiver || transaction.amount <= 0 ||
-			knownUsers.count(transaction.sender) == 0 || knownUsers.count(transaction.receiver) == 0 ||
-			transaction.id != hash(serializeTransaction(transaction.sender, transaction.receiver,
-				transaction.amount, transaction.sequence))) {
-			throw std::runtime_error("Transaction pool contains an invalid transaction.");
-		}
-		if (candidateIds.count(transaction.id) != 0 ||
-			candidateSequences.count(transaction.sequence) != 0) {
-			throw std::runtime_error("Transaction pool contains a confirmed or duplicate transaction.");
-		}
-
-		auto sender = candidateBalances.find(transaction.sender);
-		auto receiver = candidateBalances.find(transaction.receiver);
-		if (sender == candidateBalances.end() || receiver == candidateBalances.end()) {
-			throw std::runtime_error("Transaction pool references an unknown account.");
-		}
-		if (sender->second < transaction.amount) {
-			continue;
-		}
-		if (receiver->second > std::numeric_limits<std::int64_t>::max() - transaction.amount) {
-			throw std::runtime_error("Transaction would overflow a recipient balance.");
-		}
-
-		sender->second -= transaction.amount;
-		receiver->second += transaction.amount;
-		candidateIds.insert(transaction.id);
-		candidateSequences.insert(transaction.sequence);
-		selected.push_back(transaction);
 	}
 	return selected;
 }
@@ -411,10 +573,10 @@ bool verifyBlock(const Block& block,
 				 const Block& previousBlock,
 				 std::size_t height,
 				 const std::set<std::string>& knownUsers,
-				 const Balances& confirmedBalances,
+				 const UtxoSet& confirmedUtxos,
 				 const std::set<std::string>& confirmedTransactionIds,
 				 const std::set<std::uint64_t>& confirmedSequences,
-				 Balances& resultingBalances,
+				 UtxoSet& resultingUtxos,
 				 std::set<std::string>& resultingTransactionIds,
 				 std::set<std::uint64_t>& resultingSequences,
 				 std::string& reason)
@@ -437,20 +599,20 @@ bool verifyBlock(const Block& block,
 		return false;
 	}
 
-	Balances candidateBalances;
+	UtxoSet candidateUtxos;
 	std::set<std::string> candidateTransactionIds;
 	std::set<std::uint64_t> candidateSequences;
-	if (!applyTransactions(block.transactions, knownUsers, confirmedBalances,
+	if (!applyTransactions(block.transactions, knownUsers, confirmedUtxos,
 						   confirmedTransactionIds, confirmedSequences,
-						   candidateBalances, candidateTransactionIds, candidateSequences, reason)) {
+						   candidateUtxos, candidateTransactionIds, candidateSequences, reason)) {
 		return false;
 	}
-	if (sumBalances(candidateBalances) != sumBalances(confirmedBalances)) {
-		reason = "block changed the total balance";
+	if (sumUtxos(candidateUtxos) != sumUtxos(confirmedUtxos)) {
+		reason = "block changed the total UTXO supply";
 		return false;
 	}
 
-	resultingBalances = std::move(candidateBalances);
+	resultingUtxos = std::move(candidateUtxos);
 	resultingTransactionIds = std::move(candidateTransactionIds);
 	resultingSequences = std::move(candidateSequences);
 	return true;
@@ -458,7 +620,7 @@ bool verifyBlock(const Block& block,
 
 bool verifyChain(const std::vector<Block>& chain,
 				 const std::vector<User>& users,
-				 Balances& resultingBalances,
+				 UtxoSet& resultingUtxos,
 				 std::string& reason)
 {
 	if (chain.empty()) {
@@ -480,26 +642,25 @@ bool verifyChain(const std::vector<Block>& chain,
 	}
 
 	const std::set<std::string> knownUsers = userKeysFor(users);
-	const Balances initialBalances = balancesFor(users);
-	Balances balances = initialBalances;
+	UtxoSet utxos = initialUtxoSet(users);
 	std::set<std::string> transactionIds;
 	std::set<std::uint64_t> sequences;
 
 	for (std::size_t index = 1; index < chain.size(); ++index) {
-		Balances updatedBalances;
+		UtxoSet updatedUtxos;
 		std::set<std::string> updatedTransactionIds;
 		std::set<std::uint64_t> updatedSequences;
 		if (!verifyBlock(chain[index], chain[index - 1], index, knownUsers,
-						 balances, transactionIds, sequences, updatedBalances,
+						 utxos, transactionIds, sequences, updatedUtxos,
 						 updatedTransactionIds, updatedSequences, reason)) {
 			return false;
 		}
-		balances = std::move(updatedBalances);
+		utxos = std::move(updatedUtxos);
 		transactionIds = std::move(updatedTransactionIds);
 		sequences = std::move(updatedSequences);
 	}
 
-	resultingBalances = std::move(balances);
+	resultingUtxos = std::move(utxos);
 	return true;
 }
 
@@ -530,14 +691,14 @@ RunSummary runSimulation()
 	const auto start = std::chrono::steady_clock::now();
 	std::mt19937_64 generator(GENERATION_SEED);
 	const std::vector<User> users = generateUsers(generator);
-	const Balances initialBalances = balancesFor(users);
-	const std::int64_t initialSupply = sumBalances(initialBalances);
-	const std::vector<Transaction> transactions = generateTransactions(generator, users, initialBalances);
+	const UtxoSet initialUtxos = initialUtxoSet(users);
+	const std::int64_t initialSupply = sumUtxos(initialUtxos);
+	const std::vector<Transaction> transactions = generateTransactions(generator, users, initialUtxos);
 	const std::set<std::string> knownUsers = userKeysFor(users);
 
 	std::vector<Block> chain;
 	chain.push_back(makeGenesisBlock());
-	Balances confirmedBalances = initialBalances;
+	UtxoSet confirmedUtxos = initialUtxos;
 	std::set<std::string> confirmedTransactionIds;
 	std::set<std::uint64_t> confirmedSequences;
 	std::vector<Transaction> pool = transactions;
@@ -553,7 +714,7 @@ RunSummary runSimulation()
 
 		for (std::size_t index = 0; index < CANDIDATE_COUNT; ++index) {
 			std::vector<Transaction> selected = selectCandidateTransactions(
-				pool, knownUsers, confirmedBalances, confirmedTransactionIds,
+				pool, knownUsers, confirmedUtxos, confirmedTransactionIds,
 				confirmedSequences, generator);
 			if (selected.empty()) {
 				candidateSummaries.push_back({ index + 1, 0, chain.back().hash,
@@ -564,13 +725,13 @@ RunSummary runSimulation()
 			}
 
 			Block candidate = makeCandidateBlock(std::move(selected), chain.back().hash, chain.size());
-			Balances candidateBalances;
+			UtxoSet candidateUtxos;
 			std::set<std::string> candidateTransactionIds;
 			std::set<std::uint64_t> candidateSequences;
 			std::string reason;
 			if (!verifyBlock(candidate, chain.back(), chain.size(), knownUsers,
-						 confirmedBalances, confirmedTransactionIds, confirmedSequences,
-						 candidateBalances, candidateTransactionIds, candidateSequences, reason)) {
+							 confirmedUtxos, confirmedTransactionIds, confirmedSequences,
+							 candidateUtxos, candidateTransactionIds, candidateSequences, reason)) {
 				throw std::runtime_error("Candidate block failed validation: " + reason);
 			}
 
@@ -594,13 +755,13 @@ RunSummary runSimulation()
 		}
 
 		const Block& winner = candidates[winningCandidate];
-		Balances updatedBalances;
+		UtxoSet updatedUtxos;
 		std::set<std::string> updatedTransactionIds;
 		std::set<std::uint64_t> updatedSequences;
 		std::string reason;
 		if (!verifyBlock(winner, chain.back(), chain.size(), knownUsers,
-						 confirmedBalances, confirmedTransactionIds, confirmedSequences,
-						 updatedBalances, updatedTransactionIds, updatedSequences, reason)) {
+						 confirmedUtxos, confirmedTransactionIds, confirmedSequences,
+						 updatedUtxos, updatedTransactionIds, updatedSequences, reason)) {
 			throw std::runtime_error("Winning candidate failed final validation: " + reason);
 		}
 
@@ -613,21 +774,21 @@ RunSummary runSimulation()
 			return includedTransactionIds.count(transaction.id) != 0;
 		}), pool.end());
 
-		confirmedBalances = std::move(updatedBalances);
+		confirmedUtxos = std::move(updatedUtxos);
 		confirmedTransactionIds = std::move(updatedTransactionIds);
 		confirmedSequences = std::move(updatedSequences);
 		chain.push_back(std::move(candidates[winningCandidate]));
 		candidatesByBlock.push_back(std::move(candidateSummaries));
 	}
 
-	Balances verifiedBalances;
+	UtxoSet verifiedUtxos;
 	std::string reason;
-	if (!verifyChain(chain, users, verifiedBalances, reason)) {
+	if (!verifyChain(chain, users, verifiedUtxos, reason)) {
 		throw std::runtime_error("Final chain validation failed: " + reason);
 	}
-	const std::int64_t finalSupply = sumBalances(verifiedBalances);
-	if (initialSupply != finalSupply || confirmedBalances != verifiedBalances) {
-		throw std::runtime_error("Final balances do not match the independently verified chain.");
+	const std::int64_t finalSupply = sumUtxos(verifiedUtxos);
+	if (initialSupply != finalSupply || confirmedUtxos != verifiedUtxos) {
+		throw std::runtime_error("Final UTXO state does not match the independently verified chain.");
 	}
 
 	const auto stop = std::chrono::steady_clock::now();
@@ -650,15 +811,21 @@ bool runSelfTests(std::ostream& output)
 	check(digest.size() == 64 && digest == hash("v1 deterministic hash test"),
 		  "hash output has fixed length and is deterministic");
 	check(digest != hash("v1 deterministic hash test!"), "different inputs produce different test hashes");
-	check(serializeTransaction("a12f", "b34e", 100, 5) == "a12f|b34e|100|5",
-		  "transaction serialization uses the documented field order");
+	check(serializeTransaction("a12f", { { "b34e", 2 } }, { { "c56d", 100 } }, 5) ==
+		  "a12f|5|1|b34e:2|1|c56d:100",
+		  "transaction serialization uses the documented UTXO field order");
 
+	const auto makeMerkleLeaf = [](const std::string& sender, const std::string& receiver,
+								   std::uint64_t sequence) {
+		return makeTransaction(sender, { { "fixture-" + std::to_string(sequence), 0 } },
+			{ { receiver, 1 } }, sequence);
+	};
 	const std::vector<Transaction> merkleLeaves{
-		makeTransaction("alice", "bob", 1, 101),
-		makeTransaction("alice", "carol", 2, 102),
-		makeTransaction("bob", "alice", 3, 103),
-		makeTransaction("carol", "bob", 4, 104),
-		makeTransaction("bob", "carol", 5, 105)
+		makeMerkleLeaf("alice", "bob", 101),
+		makeMerkleLeaf("alice", "carol", 102),
+		makeMerkleLeaf("bob", "alice", 103),
+		makeMerkleLeaf("carol", "bob", 104),
+		makeMerkleLeaf("bob", "carol", 105)
 	};
 	const auto expectedMerkleRoot = [&merkleLeaves](std::size_t count) {
 		std::vector<std::string> level;
@@ -695,66 +862,99 @@ bool runSelfTests(std::ostream& output)
 	check(!calculateTransactionRoot({ invalidLeaf }, invalidRoot), "Merkle tree rejects malformed transaction IDs");
 
 	const std::set<std::string> users{ "alice", "bob", "carol" };
-	const Balances initial{ { "alice", 100 }, { "bob", 10 }, { "carol", 0 } };
+	const UtxoSet initial{
+		{ { "genesis-alice", 0 }, { "alice", 100 } },
+		{ { "genesis-bob", 0 }, { "bob", 10 } },
+		{ { "genesis-carol", 0 }, { "carol", 0 } }
+	};
 	const std::set<std::string> emptyIds;
 	const std::set<std::uint64_t> emptySequences;
-	Balances updated;
+	UtxoSet updated;
 	std::set<std::string> updatedIds;
 	std::set<std::uint64_t> updatedSequences;
 	std::string reason;
-	const Transaction valid = makeTransaction("alice", "bob", 70, 1);
+	const Transaction valid = makeTransaction("alice", { { "genesis-alice", 0 } },
+		{ { "bob", 70 }, { "alice", 30 } }, 1);
 	check(applyTransactions({ valid }, users, initial, emptyIds, emptySequences,
 							updated, updatedIds, updatedSequences, reason) &&
-		  updated.at("alice") == 30 && updated.at("bob") == 80 && sumBalances(updated) == 110,
-		  "valid transfer updates balances without changing supply");
+		  updated.count({ valid.id, 0 }) == 1 && updated.count({ valid.id, 1 }) == 1 &&
+		  balancesFromUtxos(updated).at("alice") == 30 &&
+		  balancesFromUtxos(updated).at("bob") == 80 && sumUtxos(updated) == 110,
+		  "valid UTXO transfer updates outputs without changing supply");
 
-	const Transaction secondSpend = makeTransaction("alice", "carol", 70, 2);
+	const Transaction secondSpend = makeTransaction("alice", { { "genesis-alice", 0 } },
+		{ { "carol", 70 }, { "alice", 30 } }, 2);
 	check(!applyTransactions({ valid, secondSpend }, users, initial, emptyIds, emptySequences,
 							 updated, updatedIds, updatedSequences, reason) &&
-		  initial.at("alice") == 100 && initial.at("bob") == 10,
-		  "overspending within one block is rejected without changing confirmed balances");
+		  initial.count({ "genesis-alice", 0 }) == 1 && sumUtxos(initial) == 110,
+		  "a double-spend within one block is rejected without changing confirmed UTXOs");
 
-	Transaction tampered = valid;
-	++tampered.amount;
-	check(!applyTransactions({ tampered }, users, initial, emptyIds, emptySequences,
-								 updated, updatedIds, updatedSequences, reason),
-		  "transaction field tampering is rejected by the transaction ID check");
+	const Transaction duplicateInput = makeTransaction("alice",
+		{ { "genesis-alice", 0 }, { "genesis-alice", 0 } }, { { "bob", 200 } }, 3);
+	check(!applyTransactions({ duplicateInput }, users, initial, emptyIds, emptySequences,
+							 updated, updatedIds, updatedSequences, reason),
+		  "duplicate inputs are rejected");
+	const Transaction wrongOwner = makeTransaction("alice", { { "genesis-bob", 0 } },
+		{ { "carol", 10 } }, 4);
+	check(!applyTransactions({ wrongOwner }, users, initial, emptyIds, emptySequences,
+							 updated, updatedIds, updatedSequences, reason),
+		  "spending an output owned by another user is rejected");
+	const Transaction unbalanced = makeTransaction("alice", { { "genesis-alice", 0 } },
+		{ { "bob", 99 } }, 5);
+	check(!applyTransactions({ unbalanced }, users, initial, emptyIds, emptySequences,
+							 updated, updatedIds, updatedSequences, reason),
+		  "transactions that create or destroy value are rejected");
+
+	const Transaction parent = valid;
+	const Transaction child = makeTransaction("bob", { { parent.id, 0 } },
+		{ { "carol", 50 }, { "bob", 20 } }, 6);
+	UtxoSet dependencyUtxos = initial;
+	std::set<std::string> dependencyIds;
+	std::set<std::uint64_t> dependencySequences;
+	check(applyTransaction(child, users, dependencyUtxos, dependencyIds,
+						   dependencySequences, reason) == TransactionApplyResult::deferred &&
+		  applyTransaction(parent, users, dependencyUtxos, dependencyIds,
+						   dependencySequences, reason) == TransactionApplyResult::applied &&
+		  applyTransaction(child, users, dependencyUtxos, dependencyIds,
+						   dependencySequences, reason) == TransactionApplyResult::applied &&
+		  sumUtxos(dependencyUtxos) == 110,
+		  "dependent transactions defer until their parent output is available");
 
 	const Block genesis = makeGenesisBlock();
 	const Block candidateA = makeCandidateBlock({ valid }, genesis.hash, 1);
 	const Block candidateB = makeCandidateBlock({ secondSpend }, genesis.hash, 1);
-	Balances candidateABalances;
-	Balances candidateBBalances;
+	UtxoSet candidateAUtxos;
+	UtxoSet candidateBUtxos;
 	std::set<std::string> candidateAIds;
 	std::set<std::string> candidateBIds;
 	std::set<std::uint64_t> candidateASequences;
 	std::set<std::uint64_t> candidateBSequences;
 	const bool candidateAValid = verifyBlock(candidateA, genesis, 1, users, initial,
-		emptyIds, emptySequences, candidateABalances, candidateAIds, candidateASequences, reason);
+		emptyIds, emptySequences, candidateAUtxos, candidateAIds, candidateASequences, reason);
 	const bool candidateBValid = verifyBlock(candidateB, genesis, 1, users, initial,
-		emptyIds, emptySequences, candidateBBalances, candidateBIds, candidateBSequences, reason);
+		emptyIds, emptySequences, candidateBUtxos, candidateBIds, candidateBSequences, reason);
 	check(candidateAValid && candidateBValid && candidateA.previousHash == candidateB.previousHash &&
-		candidateA.timestamp == candidateB.timestamp && initial.at("alice") == 100 &&
+		candidateA.timestamp == candidateB.timestamp && initial.count({ "genesis-alice", 0 }) == 1 &&
 		candidateAIds != candidateBIds,
-		"competing candidates validate from the same confirmed state without cross-applying balances");
+		"competing candidates validate from the same confirmed UTXO state");
 
 	Block tamperedBlock = candidateA;
-	++tamperedBlock.transactions.front().amount;
-	Balances rejectedBalances;
+	++tamperedBlock.transactions.front().outputs.front().amount;
+	UtxoSet rejectedUtxos;
 	std::set<std::string> rejectedIds;
 	std::set<std::uint64_t> rejectedSequences;
 	check(!verifyBlock(tamperedBlock, genesis, 1, users, initial, emptyIds, emptySequences,
-		rejectedBalances, rejectedIds, rejectedSequences, reason),
+		rejectedUtxos, rejectedIds, rejectedSequences, reason),
 		"block transaction tampering is rejected when its Merkle root no longer matches");
 	Block incorrectLink = candidateA;
 	incorrectLink.previousHash = hash("unrelated previous block");
 	check(!verifyBlock(incorrectLink, genesis, 1, users, initial, emptyIds, emptySequences,
-		rejectedBalances, rejectedIds, rejectedSequences, reason),
+		rejectedUtxos, rejectedIds, rejectedSequences, reason),
 		"a candidate with an incorrect previous-block link is rejected");
 
 	Block duplicateBlock = makeCandidateBlock({ valid, valid }, genesis.hash, 1);
 	check(!verifyBlock(duplicateBlock, genesis, 1, users, initial, emptyIds, emptySequences,
-		rejectedBalances, rejectedIds, rejectedSequences, reason),
+		rejectedUtxos, rejectedIds, rejectedSequences, reason),
 		"duplicate transactions in a candidate block are rejected");
 
 	Block proof{ BLOCK_VERSION, std::string(64, '0'), FIRST_TIMESTAMP + 60,
