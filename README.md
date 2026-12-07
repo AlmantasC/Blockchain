@@ -1,20 +1,21 @@
-# Supaprastinta blokų grandinė (Blokų grandinių technologijos, 2 užduotis, v0.21)
+# Supaprastinta blokų grandinė (Blokų grandinių technologijos, 2 užduotis, v0.3)
 
 ## Turinys
 1. [Santrauka](#1-santrauka)
 2. [Paleidimas](#2-paleidimas)
-3. [v0.21 modelis](#3-v021-modelis)
+3. [v0.3 modelis](#3-v03-modelis)
 4. [Maišos funkcija](#4-maišos-funkcija)
 5. [Atkuriamas pavyzdys](#5-atkuriamas-pavyzdys)
 6. [Patikros](#6-patikros)
-7. [Versija ir apribojimai](#7-versija-ir-apribojimai)
-8. [DI naudojimas ir autorystė](#8-di-naudojimas-ir-autorystė)
+7. [v0.3 patobulinimų įvertinimas](#7-v03-patobulinimų-įvertinimas)
+8. [Versija ir apribojimai](#8-versija-ir-apribojimai)
+9. [DI darbo žurnalas](#9-di-darbo-žurnalas)
 
 ## 1. Santrauka
 
-Šioje saugykloje įgyvendintas v0.21 etapas: v0.2 Merkle medis ir penki kandidatai papildyti UTXO apskaita bei lygiagrečiu kandidatų kasimu. Programa sugeneruoja 1 000 vartotojų ir 10 000 pervedimų; kiekvienam grandinės aukščiui kandidatai paruošiami deterministiškai, iškasami nepriklausomose gijose ir patikrinami. Į grandinę įtraukiamas geriausias galiojantis kandidatas.
+v0.3 remiasi `v0.21` UTXO apskaita, Merkle medžiu ir lygiagrečiu kandidatų kasimu. Šiame etape sumažintos nereikalingos UTXO apskaitos sąnaudos ir išskirti Merkle bei rezultatų pateikimo moduliai. Programa sugeneruoja 1 000 vartotojų ir 10 000 pervedimų; kiekvienam grandinės aukščiui kandidatai paruošiami deterministiškai, iškasami nepriklausomose gijose ir patikrinami. Į grandinę įtraukiamas geriausias galiojantis kandidatas.
 
-| Sritis | v0.21 sprendimas |
+| Sritis | v0.3 sprendimas |
 |---|---|
 | Registro modelis | UTXO rinkinys; likučiai apskaičiuojami iš neišleistų išvesčių |
 | Vartotojai / transakcijos | 1 000 / 10 000 |
@@ -47,7 +48,7 @@ Iš saugyklos šakninio katalogo:
 - Numatytasis paleidimas kiekvienam priimtam blokui išveda aukštį, transakcijų skaičių, ankstesnę maišą, Merkle šaknį, bloko maišą, sunkumą ir penkių kasėjų laikų sumą. Po to išvedamos kandidatų antraštės maišos, `nonce`, bandymų skaičius, kasimo trukmė, patikros būsena ir pažymėtas laimėtojas.
 - `--help` išveda palaikomų komandų eilutės parametrų sąrašą.
 
-## 3. v0.21 modelis
+## 3. v0.3 modelis
 
 ### Vartotojai ir transakcijos
 - Fiksuotas generatoriaus seed (`0x5EED0F1A5C0DE001`) sukuria 1 000 vartotojų su simuliuotais viešojo rakto identifikatoriais ir pradiniais sveikaisiais likučiais nuo 100 iki 1 000 000.
@@ -65,8 +66,8 @@ Iš saugyklos šakninio katalogo:
 
 ### Blokai ir Merkle medis
 - Viename bloke – ne daugiau kaip 100 pervedimų.
-- v0.21 `tx_root` yra UTXO transakcijų ID Merkle šaknis. Lapai – transakcijų ID 32 baitų reikšmės (hex dekoduojamos į baitus); vidinis mazgas yra `H(kairiojo vaiko baitai || dešiniojo vaiko baitai)`. Jei lygyje lieka vienas mazgas, jis poruojamas su savo kopija. Vieno lapo medis grąžina to lapo ID, tuščias genezės blokas naudoja `H(tuščia baitų seka)`.
-- Bloko antraštė serializuojama kaip `version|prev_hash|timestamp|tx_root|nonce|difficulty`; v0.21 bloko formatas naudoja `version=3`.
+- `tx_root` yra UTXO transakcijų ID Merkle šaknis. Lapai – transakcijų ID 32 baitų reikšmės (hex dekoduojamos į baitus); vidinis mazgas yra `H(kairiojo vaiko baitai || dešiniojo vaiko baitai)`. Jei lygyje lieka vienas mazgas, jis poruojamas su savo kopija. Vieno lapo medis grąžina to lapo ID, tuščias genezės blokas naudoja `H(tuščia baitų seka)`.
+- Bloko antraštė serializuojama kaip `version|prev_hash|timestamp|tx_root|nonce|difficulty`; formatas išlieka `version=3`, kaip ir v0.21, nes bloko duomenų struktūra nepasikeitė.
 
 ### Genezės blokas ir kasimas
 - Grandinę pradeda fiksuotas tuščias genezės blokas; jam darbo įrodymas netaikomas.
@@ -116,12 +117,46 @@ Block 1 | transactions=100 | prev_hash=ab88b63794ef6cabf17098a0c7292c8eaa2af6f91
 
 Pilnos simuliacijos patikra užtikrina, kad kiekvienam priimtam blokui patikrinti penki kandidatai, pasirinktas mažiausios maišos laimėtojas, priimtos visos tinkamos transakcijos ir sutampa pradinė bei galutinė UTXO pasiūla.
 
-## 7. Versija ir apribojimai
+## 7. v0.3 patobulinimų įvertinimas
 
-- `v0.1` žyma išsaugo pradinę vieno kandidato versiją; `v0.2` pridėjo Merkle medį ir penkis kandidatus; `v0.21` prideda UTXO apskaitą ir lygiagretų kandidatų kasimą.
+### Priimti patobulinimai
+- **UTXO validavimo efektyvumas:** anksčiau kiekviena bloko transakcija prieš ir po pritaikymo perskaičiuodavo visą UTXO pasiūlą. Pašalinti šie du viso rinkinio perėjimai iš kiekvienos transakcijos. Įvesties ir išvesties sumos tikrinamos transakcijoje, o bendras UTXO kiekis nepriklausomai tikrinamas vieną kartą bloko validacijoje ir atkuriant grandinę.
+- **Merkle skaičiavimas:** iškeltas į `MerkleTree.cpp`. Transakcijų ID dekoduojami į baitus vieną kartą lapų lygyje; tarpiniai lygiai laikomi baitais, išvengiant pakartotinio tų pačių vaikų dekodavimo.
+- **Kodo struktūra:** konsolės rezultatų formatavimas iškeltas į `BlockchainOutput.cpp`; Merkle logika atskirta nuo blokų simuliavimo `BlockchainModel.cpp`. Vieši simuliacijos duomenų tipai ir API liko `BlockchainModel.h`.
+- `mylib.cpp` ir `hash` algoritmas nepakeisti; todėl transakcijų, Merkle ir blokų maišos išlieka suderinamos su v0.21.
+
+### v0.21 ir v0.3 palyginimas
+Tas pats kompiuteris, `Debug | x64`, fiksuotas seed `0x5EED0F1A5C0DE001`, 1 000 vartotojų, 10 000 transakcijų ir pilna simuliacija. Laikai yra vieno paleidimo, todėl laikytini orientaciniais, o ne statistiškai patikimu benchmarku.
+
+| Rodiklis | v0.21 | v0.3 | Rezultatas |
+|---|---:|---:|---|
+| Programos laikas (`Elapsed seconds`) | 123.981 s | 101.820 s | ~17.9 % trumpiau |
+| Išorinis sieninis laikas | 124.167 s | 101.989 s | ~17.9 % trumpiau |
+| Visų kandidatų kasimo laikų suma | 114,687 ms | 121,454 ms | pagerėjimo nematyti |
+| Priimtos transakcijos / blokai | 10,000 / 100 | 10,000 / 100 | sutampa |
+| Pradinė ir galutinė pasiūla | 510,248,929 / 510,248,929 | 510,248,929 / 510,248,929 | sutampa |
+| Pirmo bloko maiša / Merkle šaknis | `0002a85f…e0e21fc` / `10a5b289…6080092e` | tokios pačios | sutampa |
+
+Pagrindinis stebėtas pagreitėjimas atitinka pašalintus perteklinius UTXO rinkinio perėjimus; iš vieno paleidimo negalima tiksliai atskirti kiekvieno pakeitimo poveikio. Kasimo trukmės suma net sumažėjimo nerodo. Todėl pasiūlymas keisti `std::async` į ilgalaikį gijų telkinį atmestas: šis matavimas neįrodo, kad gijų sukūrimo sąnaudos yra reikšmingas ribojantis veiksnys. Verta pakartotinai įvertinti su keliais Release paleidimais ir profiliavimu.
+
+### Patikros ir apribojimai
+- v0.21 ir v0.3 `--self-test` patikros sėkmingos; v0.3 projektas sukompiliuotas `Debug | x64`.
+- Patikrintos tos pačios pradinės sąlygos, visos transakcijos, tiekimo išsaugojimas, blokų skaičius, kandidatai ir nugalėtojų pasirinkimas.
+- Benchmarkas atliktas po vieną kartą kiekvienai versijai; vykdymo laikas priklauso nuo sistemos apkrovos. Reikėtų kelių pakartojimų ir Release konfigūracijos prieš darant tvirtas našumo išvadas.
+- Apribojimai išlieka: mokomoji nekriptografinė maiša, vieno proceso simuliacija, nėra parašų, mokesčių ar P2P tinklo.
+
+## 8. Versija ir apribojimai
+
+- `v0.1` išsaugo pradinę vieno kandidato versiją; `v0.2` pridėjo Merkle medį ir penkis kandidatus; `v0.21` – UTXO ir lygiagretų kasimą; `v0.3` optimizuoja validavimo darbą ir išskiria atsakomybių modulius.
 - Maišos funkcija nėra kriptografinė (žr. 4 skyrių).
 - Tai vieno proceso simuliacija be decentralizuoto tinklo, skaitmeninių parašų ir mokesčių (žr. 1 skyrių).
 
-## 8. DI naudojimas ir autorystė
+## 9. DI darbo žurnalas
 
-**Įrankis:** GitHub Copilot padėjo atlikti realizaciją, parašyti dokumentaciją ir atlikti patikras.
+- **Įrankis:** GitHub Copilot, Visual Studio Community 2026. **Modelis:** sąsajoje naudoto modelio identifikatorius nebuvo pateiktas, todėl jo nespėju.
+- **Data:** 2026-12-07.
+- **Reikšminga užklausa:** “What improvements would you suggest for code structure and calculation efficiency?”
+- **Įgyvendinimo užklausa:** v0.3 naujoje šakoje įgyvendinti pasiūlytus struktūros ir efektyvumo pakeitimus, išsaugoti maišą, palyginti su v0.21 ir laikytis PDF dokumentavimo gairių.
+- **Kodo kontekstas / problema:** `BlockchainModel.cpp`, `BlockchainModel.h`, `Blockchain.vcxproj`, UTXO validavimas, kandidatų kasimas ir Merkle šaknies skaičiavimas. Svarbus fragmentas – `applyTransactions`, kur kiekvienai transakcijai buvo kviečiama `sumUtxos` prieš ir po pakeitimo; taip pat `calculateTransactionRoot`, kuriame Merkle skaičiavimas buvo susietas su simuliavimo moduliu.
+- **Įvertinimas:** priimti perteklinių UTXO sumų skenavimų pašalinimas ir Merkle / rezultatų modulių atskyrimas. Gijų telkinio pasiūlymas atmestas dėl nepakankamų našumo įrodymų; žr. matavimų apribojimus aukščiau.
+- **Autorystė:** GitHub Copilot padėjo atlikti realizaciją, dokumentaciją ir patikras.
