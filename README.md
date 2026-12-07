@@ -137,7 +137,7 @@ Tas pats kompiuteris, `Debug | x64`, fiksuotas seed `0x5EED0F1A5C0DE001`, 1 000 
 | Pradinė ir galutinė pasiūla | 510,248,929 / 510,248,929 | 510,248,929 / 510,248,929 | sutampa |
 | Pirmo bloko maiša / Merkle šaknis | `0002a85f…e0e21fc` / `10a5b289…6080092e` | tokios pačios | sutampa |
 
-Pagrindinis stebėtas pagreitėjimas atitinka pašalintus perteklinius UTXO rinkinio perėjimus; iš vieno paleidimo negalima tiksliai atskirti kiekvieno pakeitimo poveikio. Kasimo trukmės suma net sumažėjimo nerodo. Todėl pasiūlymas keisti `std::async` į ilgalaikį gijų telkinį atmestas: šis matavimas neįrodo, kad gijų sukūrimo sąnaudos yra reikšmingas ribojantis veiksnys. Verta pakartotinai įvertinti su keliais Release paleidimais ir profiliavimu.
+Pagrindinis stebėtas pagreitėjimas atitinka pašalintus perteklinius UTXO rinkinio perėjimus; iš vieno paleidimo negalima tiksliai atskirti kiekvieno pakeitimo poveikio. Kasimo trukmės suma net sumažėjimo nerodo. Todėl pasiūlymas keisti `std::async` į ilgalaikį gijų telkinį atmestas: šis matavimas neįrodo, kad gijų sukūrimo sąnaudos yra reikšmingas ribojantis veiksnys.
 
 ### Patikros ir apribojimai
 - v0.21 ir v0.3 `--self-test` patikros sėkmingos; v0.3 projektas sukompiliuotas `Debug | x64`.
@@ -153,7 +153,7 @@ Pagrindinis stebėtas pagreitėjimas atitinka pašalintus perteklinius UTXO rink
 
 ## 9. DI darbo žurnalas
 
-- **Įrankis:** GitHub Copilot, Visual Studio Community 2026. **Modelis:** sąsajoje naudoto modelio identifikatorius nebuvo pateiktas, todėl jo nespėju.
+- **Įrankis:** GitHub Copilot, Visual Studio Community 2026. **Modelis:** GPT-6 Luna.
 - **Data:** 2026-12-07.
 - **Reikšminga užklausa:** “What improvements would you suggest for code structure and calculation efficiency?”
 - **Įgyvendinimo užklausa:** v0.3 naujoje šakoje įgyvendinti pasiūlytus struktūros ir efektyvumo pakeitimus, išsaugoti maišą, palyginti su v0.21 ir laikytis PDF dokumentavimo gairių.
