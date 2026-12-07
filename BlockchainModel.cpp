@@ -65,13 +65,42 @@ std::string serializeTransaction(const std::string& sender,
 }
 
 Transaction makeTransaction(const std::string& sender,
-							 const std::string& receiver,
-							 std::int64_t amount,
-							 std::uint64_t sequence)
+								 const std::string& receiver,
+								 std::int64_t amount,
+								 std::uint64_t sequence)
 {
 	Transaction transaction{ sender, receiver, amount, sequence, {} };
 	transaction.id = hash(serializeTransaction(sender, receiver, amount, sequence));
 	return transaction;
+}
+
+int hexDigit(char value)
+{
+	if (value >= '0' && value <= '9') {
+		return value - '0';
+	}
+	if (value >= 'a' && value <= 'f') {
+		return value - 'a' + 10;
+	}
+	return -1;
+}
+
+bool decodeDigest(const std::string& digest, std::string& bytes)
+{
+	if (digest.size() != 64) {
+		return false;
+	}
+	bytes.clear();
+	bytes.reserve(32);
+	for (std::size_t index = 0; index < digest.size(); index += 2) {
+		const int high = hexDigit(digest[index]);
+		const int low = hexDigit(digest[index + 1]);
+		if (high < 0 || low < 0) {
+			return false;
+		}
+		bytes.push_back(static_cast<char>((high << 4) | low));
+	}
+	return true;
 }
 
 std::string serializeHeader(const Block& block)
@@ -81,14 +110,41 @@ std::string serializeHeader(const Block& block)
 		std::to_string(block.nonce) + "|" + std::to_string(block.difficulty);
 }
 
-std::string calculateTransactionRoot(const std::vector<Transaction>& transactions)
+bool calculateTransactionRoot(const std::vector<Transaction>& transactions, std::string& root)
 {
-	std::string transactionIds;
-	transactionIds.reserve(transactions.size() * 64);
-	for (const Transaction& transaction : transactions) {
-		transactionIds += transaction.id;
+	if (transactions.empty()) {
+		root = hash("");
+		return true;
 	}
-	return hash(transactionIds);
+
+	std::vector<std::string> level;
+	level.reserve(transactions.size());
+	for (const Transaction& transaction : transactions) {
+		std::string leafBytes;
+		if (!decodeDigest(transaction.id, leafBytes)) {
+			return false;
+		}
+		level.push_back(transaction.id);
+	}
+
+	while (level.size() > 1) {
+		std::vector<std::string> parents;
+		parents.reserve((level.size() + 1) / 2);
+		for (std::size_t index = 0; index < level.size(); index += 2) {
+			const std::size_t rightIndex = std::min(index + 1, level.size() - 1);
+			std::string leftBytes;
+			std::string rightBytes;
+			if (!decodeDigest(level[index], leftBytes) ||
+				!decodeDigest(level[rightIndex], rightBytes)) {
+				return false;
+			}
+			parents.push_back(hash(leftBytes + rightBytes));
+		}
+		level = std::move(parents);
+	}
+
+	root = level.front();
+	return true;
 }
 
 bool hasLeadingZeroes(const std::string& value, unsigned count)
@@ -298,7 +354,9 @@ bool verifyBlock(const Block& block,
 		reason = "invalid block header or transaction count";
 		return false;
 	}
-	if (block.transactionRoot != calculateTransactionRoot(block.transactions)) {
+	std::string calculatedRoot;
+	if (!calculateTransactionRoot(block.transactions, calculatedRoot) ||
+		block.transactionRoot != calculatedRoot) {
 		reason = "transaction root does not match block contents";
 		return false;
 	}
@@ -414,8 +472,10 @@ RunSummary runSimulation()
 
 		Block candidate{ BLOCK_VERSION, chain.back().hash,
 						 FIRST_TIMESTAMP + static_cast<std::uint64_t>(chain.size()) * 60,
-						 calculateTransactionRoot(candidateTransactions), 0, DIFFICULTY,
-						 {}, std::move(candidateTransactions), 0, 0.0 };
+						 {}, 0, DIFFICULTY, {}, std::move(candidateTransactions), 0, 0.0 };
+		if (!calculateTransactionRoot(candidate.transactions, candidate.transactionRoot)) {
+			throw std::runtime_error("Generated transaction has an invalid ID encoding.");
+		}
 		mine(candidate);
 
 		Balances updatedBalances;
@@ -467,6 +527,47 @@ bool runSelfTests(std::ostream& output)
 	check(digest != hash("v1 deterministic hash test!"), "different inputs produce different test hashes");
 	check(serializeTransaction("a12f", "b34e", 100, 5) == "a12f|b34e|100|5",
 		  "transaction serialization uses the documented field order");
+
+	const std::vector<Transaction> merkleLeaves{
+		makeTransaction("alice", "bob", 1, 101),
+		makeTransaction("alice", "carol", 2, 102),
+		makeTransaction("bob", "alice", 3, 103),
+		makeTransaction("carol", "bob", 4, 104),
+		makeTransaction("bob", "carol", 5, 105)
+	};
+	const auto expectedMerkleRoot = [&merkleLeaves](std::size_t count) {
+		std::vector<std::string> level;
+		for (std::size_t index = 0; index < count; ++index) {
+			level.push_back(merkleLeaves[index].id);
+		}
+		while (level.size() > 1) {
+			std::vector<std::string> parents;
+			for (std::size_t index = 0; index < level.size(); index += 2) {
+				std::string left;
+				std::string right;
+				decodeDigest(level[index], left);
+				decodeDigest(level[std::min(index + 1, level.size() - 1)], right);
+				parents.push_back(hash(left + right));
+			}
+			level = std::move(parents);
+		}
+		return level.front();
+	};
+	for (const std::size_t count : { 1U, 2U, 3U, 5U }) {
+		std::string root;
+		check(calculateTransactionRoot(std::vector<Transaction>(merkleLeaves.begin(),
+			merkleLeaves.begin() + static_cast<std::ptrdiff_t>(count)), root) &&
+			root == expectedMerkleRoot(count), "Merkle root matches the documented odd-leaf rule");
+	}
+	std::string originalRoot;
+	std::string reorderedRoot;
+	calculateTransactionRoot({ merkleLeaves[0], merkleLeaves[1], merkleLeaves[2] }, originalRoot);
+	calculateTransactionRoot({ merkleLeaves[1], merkleLeaves[0], merkleLeaves[2] }, reorderedRoot);
+	check(originalRoot != reorderedRoot, "Merkle root changes when transaction order changes");
+	Transaction invalidLeaf = merkleLeaves[0];
+	invalidLeaf.id = "not-a-hex-digest";
+	std::string invalidRoot;
+	check(!calculateTransactionRoot({ invalidLeaf }, invalidRoot), "Merkle tree rejects malformed transaction IDs");
 
 	const std::set<std::string> users{ "alice", "bob", "carol" };
 	const Balances initial{ { "alice", 100 }, { "bob", 10 }, { "carol", 0 } };
